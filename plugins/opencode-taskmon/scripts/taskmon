@@ -1,0 +1,314 @@
+#!/usr/bin/env bash
+# taskmon - publish job progress for the opencode-taskmon pill.
+#
+# one call upserts; the label defaults to the id, the unit defaults to iterations ("it").
+#   taskmon <id> <cur>[/<tot>][%] [detail]   set progress (task auto-created)
+#   taskmon <id> inc [N] [detail]            bump current (default 1)
+#   taskmon <id> done|fail [detail]          close the job
+#   taskmon <id> rm                          remove it
+#   taskmon <id> stop                        kill its --bg watcher
+#   taskmon <id>                             show its state
+# verb-first also works: taskmon done <id> [detail]
+#
+# watcher - a producer writes progress to a file, taskmon follows and republishes:
+#   taskmon watch <id> <file> [--bg] [--cur|--total N] [-u UNIT] [-l LABEL] [-i SEC] [--keep]
+#     file lines: "42%" pct · "3/8" cur/total · bare number (pct unless
+#     --total/--cur) · done|fail|error word · text after the token = detail
+#     "-" reads stdin lines instead of a file. exits on 100%, a done/fail word,
+#     or the file's removal. the task is created immediately ("watching <file>")
+#     so a dead watcher shows up as stale. --keep keeps watching past 100%.
+#
+# options: -u/--unit UNIT  -l/--label LABEL  -i/--interval SEC (watch, default 1)
+# legacy (still works): set <id> <cur> [detail] | set <id> <label> <cur> <tot> [state] [detail]
+# state: ~/.local/state/taskmon/<id>.json    unit default: $TASKMON_UNIT or it
+set -euo pipefail
+
+dir=${TASKMON_DIR:-$HOME/.local/state/taskmon}
+mkdir -p "$dir"
+
+OPT_UNIT="" OPT_LABEL="" OPT_INTERVAL="" OPT_TOTAL="" OPT_CUR=0 OPT_KEEP=0 OPT_BG=0 OPT_ALL=0
+
+now_ms() { date +%s%3N; }
+
+file_of() { printf '%s/%s.json' "$dir" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"; }
+
+pid_of() { local f; f=$(file_of "$1"); printf '%s.watch.pid' "${f%.json}"; }
+
+get_field() { jq -r --arg d "$3" --arg k "$2" '.[$k] // $d' "$1" 2>/dev/null || echo "$3"; }
+
+is_num() { [[ $1 =~ ^-?[0-9]+([.][0-9]+)?$ ]]; }
+
+num_check() { is_num "$1" || { echo "taskmon: $2 must be a number, got '$1'" >&2; exit 1; }; }
+
+parse_opts() { # collect flags into OPT_*, rest into POSITIONAL
+  POSITIONAL=()
+  while (($#)); do
+    case $1 in
+      -u|--unit) OPT_UNIT=$2; shift 2 ;;
+      -l|--label) OPT_LABEL=$2; shift 2 ;;
+      -i|--interval) OPT_INTERVAL=$2; shift 2 ;;
+      --total) OPT_TOTAL=$2; shift 2 ;;
+      --cur) OPT_CUR=1; shift ;;
+      --keep) OPT_KEEP=1; shift ;;
+      --bg) OPT_BG=1; shift ;;
+      -a|--all) OPT_ALL=1; shift ;;
+      *) POSITIONAL+=("$1"); shift ;;
+    esac
+  done
+}
+
+write_task() { # id label current total state detail [unit]
+  local id=$1 label=$2 current=$3 total=$4 state=$5 detail=$6 unit=${7:-}
+  local f startedAt
+  f=$(file_of "$id")
+  # KNOWN BUG (2026-12-01, not fixed yet): startedAt is carried over from an existing file
+  # with the same id even when that file holds a FINISHED (done/fail) run, so a reused id
+  # reports elapsed time - and the whole-run rate / ETA fallback - since its very first run
+  # (e.g. nixos-rebuild-fw16 shows "took ~12 days"). fix idea: take now_ms when the old
+  # state is done/fail.
+  startedAt=$(get_field "$f" startedAt "$(now_ms)")
+  [[ -n $unit ]] || unit=$(get_field "$f" unit "${TASKMON_UNIT:-it}")
+  jq -n \
+    --arg id "$id" --arg label "$label" --arg state "$state" --arg detail "$detail" \
+    --arg unit "$unit" --argjson current "$current" --argjson total "$total" \
+    --argjson startedAt "$startedAt" --argjson updatedAt "$(now_ms)" \
+    '{id: $id, label: $label, current: $current, total: $total,
+      state: $state, detail: $detail, unit: $unit,
+      startedAt: $startedAt, updatedAt: $updatedAt}' \
+    > "$f.tmp"
+  mv "$f.tmp" "$f"
+}
+
+# parse a progress token -> P_CUR P_TOT P_STATE (empty P_TOT = keep existing total).
+# PCT_DEFAULT=1 makes a bare number 0..100 mean percent (watcher default).
+PCT_DEFAULT=1
+parse_token() {
+  P_CUR=""; P_TOT=""; P_STATE=""
+  local c=${1//[[:space:]]/}
+  [[ -n $c ]] || return 1
+  local lc=${c,,}
+  case $lc in
+    done|ok|complete|completed|finished) P_STATE=done; return 0 ;;
+    # KNOWN MISMATCH (2026-12-01, not fixed yet): the CLI stores state "fail", but the
+    # opencode plugin (src/index.ts normalize) only recognizes "failed", so a failed job
+    # shows there as running -> stale (amber) instead of failed (red). t3 code's
+    # taskmon-bars.patch accepts both.
+    fail|failed|error|err|fatal|abort*|cancel*) P_STATE=fail; return 0 ;;
+  esac
+  case $c in
+    *%)
+      local p=${c%\%}
+      is_num "$p" || return 1
+      P_CUR=$p; P_TOT=100; return 0 ;;
+    */*)
+      local a=${c%%/*} b=${c##*/}
+      is_num "$a" && is_num "$b" || return 1
+      P_CUR=$a; P_TOT=$b; return 0 ;;
+  esac
+  is_num "$c" || return 1
+  if [[ -n $OPT_TOTAL ]]; then
+    P_CUR=$c; P_TOT=$OPT_TOTAL
+  elif ((OPT_CUR)); then
+    P_CUR=$c; P_TOT=""
+  elif ((PCT_DEFAULT)) && awk "BEGIN{exit !($c <= 100)}" 2>/dev/null; then
+    P_CUR=$c; P_TOT=100
+  else
+    P_CUR=$c; P_TOT=""
+  fi
+  return 0
+}
+
+upsert_progress() { # id current total detail   (empty total = keep existing / 0)
+  local id=$1 current=$2 total=${3:-} detail=${4:-} f
+  f=$(file_of "$id")
+  local label state
+  if [[ -f $f ]]; then
+    label=$(get_field "$f" label "$id")
+    state=$(get_field "$f" state running)
+    [[ $state == done || $state == fail ]] && state=running
+    [[ -z $total ]] && total=$(get_field "$f" total 0)
+  else
+    label=$id; state=running
+    [[ -z $total ]] && total=0
+  fi
+  [[ -n $OPT_LABEL ]] && label=$OPT_LABEL
+  [[ -n $OPT_TOTAL ]] && total=$OPT_TOTAL
+  num_check "$current" current
+  num_check "$total" total
+  write_task "$id" "$label" "$current" "$total" "$state" "$detail" "$OPT_UNIT"
+}
+
+mark_end() { # id done|fail detail
+  local id=$1 state=$2 detail=${3:-} f
+  f=$(file_of "$id")
+  [[ -f $f ]] || { echo "taskmon: no task '$id'" >&2; exit 1; }
+  local label current total
+  label=$(get_field "$f" label "$id")
+  current=$(get_field "$f" current 0)
+  total=$(get_field "$f" total 0)
+  write_task "$id" "$label" "$current" "$total" "$state" "$detail"
+}
+
+do_watch() { # id file|-
+  local id=$1 src=$2 f last=""
+  f=$(file_of "$id")
+  [[ -f $f ]] || write_task "$id" "${OPT_LABEL:-$id}" 0 "${OPT_TOTAL:-0}" running "watching $src" "$OPT_UNIT"
+  trap 'rm -f "$(pid_of "$id")"' EXIT
+  while true; do
+    local line tok rest=""
+    if [[ $src == - ]]; then
+      IFS= read -r line || break
+    else
+      if [[ -f $src ]]; then
+        line=$(tail -n 1 "$src")   # last line: handles both overwrite and append-style producers
+      else
+        [[ -n $last ]] && break   # file removed after it existed: watcher's subject is gone
+        sleep "$OPT_INTERVAL"; continue
+      fi
+    fi
+    line=${line#"${line%%[![:space:]]*}"}   # strip leading whitespace
+    tok=${line%%[[:space:]]*}
+    if [[ $line =~ [[:space:]] ]]; then
+      rest=${line#"$tok"}
+      rest=${rest#[[:space:]]}
+    fi
+    [[ $tok == "$last" ]] && { [[ $src == - ]] || sleep "$OPT_INTERVAL"; continue; }
+    last=$tok
+    PCT_DEFAULT=1
+    parse_token "$tok" || { [[ $src == - ]] || sleep "$OPT_INTERVAL"; continue; }
+    if [[ -n $P_STATE ]]; then
+      mark_end "$id" "$P_STATE" "$rest"
+      break
+    fi
+    upsert_progress "$id" "$P_CUR" "$P_TOT" "$rest"
+    # finished? (pct hit 100, or current reached a known total)
+    local cur tot
+    cur=$(get_field "$f" current 0)
+    tot=$(get_field "$f" total 0)
+    if [[ $tot != 0 ]] && awk "BEGIN{exit !($cur >= $tot)}" 2>/dev/null; then
+      if ((OPT_KEEP)); then
+        continue
+      fi
+      mark_end "$id" done "$rest"
+      break
+    fi
+    [[ $src == - ]] || sleep "$OPT_INTERVAL"
+  done
+}
+
+parse_opts "$@"
+pos=("${POSITIONAL[@]:-}")
+
+# verb-first normalization: taskmon done <id> -> taskmon <id> done
+case ${pos[0]:-} in
+  done|fail|rm|stop|inc)
+    ((${#pos[@]} >= 2)) || { echo "taskmon: ${pos[0]} <id>" >&2; exit 1; }
+    pos=("${pos[1]}" "${pos[0]}" "${pos[@]:2}")
+    ;;
+esac
+
+cmd=${pos[0]:-help}
+case $cmd in
+  watch)
+    id=${pos[1]:-}; src=${pos[2]:-}
+    [[ -n $id && -n $src ]] || { echo "usage: taskmon watch <id> <file|-> [opts]" >&2; exit 1; }
+    OPT_INTERVAL=${OPT_INTERVAL:-1}
+    is_num "$OPT_INTERVAL" || { echo "taskmon: -i must be a number" >&2; exit 1; }
+    if ((OPT_BG)); then
+      old=$(pid_of "$id")
+      [[ -f $old ]] && kill "$(cat "$old")" 2>/dev/null || true
+      child=(watch "$id" "$src")
+      [[ -n $OPT_UNIT ]] && child+=(-u "$OPT_UNIT")
+      [[ -n $OPT_LABEL ]] && child+=(-l "$OPT_LABEL")
+      [[ -n $OPT_TOTAL ]] && child+=(--total "$OPT_TOTAL")
+      ((OPT_CUR)) && child+=(--cur)
+      ((OPT_KEEP)) && child+=(--keep)
+      nohup "$0" "${child[@]}" -i "$OPT_INTERVAL" </dev/null >/dev/null 2>&1 &
+      echo $! > "$(pid_of "$id")"
+      echo "taskmon: watching $src -> $id (pid $!)"
+      exit 0
+    fi
+    do_watch "$id" "$src"
+    ;;
+  list)
+    for f in "$dir"/*.json; do
+      [[ -f $f ]] || continue
+      state=$(jq -r '.state' "$f")
+      if [[ $OPT_ALL == 1 || $state == running || $state == fail ]]; then
+        jq -r '[.state, .label, (.current|tostring) + "/" + (.total|tostring),
+                .detail, (.updatedAt/1000 | strftime("%H:%M:%S"))] | @tsv' "$f" |
+          column -t -s $'\t'
+      fi
+    done
+    ;;
+  help|-h|--help)
+    grep '^#' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+  set)
+    # legacy: set <id> <cur> [detail]  or  set <id> <label> <cur> <tot> [state] [detail]
+    ((${#pos[@]} >= 3)) || { echo "usage: taskmon set <id> <cur> [detail]  (or legacy 6-arg form)" >&2; exit 1; }
+    if ((${#pos[@]} >= 5)); then
+      id=${pos[1]} label=${pos[2]} cur=${pos[3]} tot=${pos[4]}
+      state=${pos[5]:-running}; detail=${pos[6]:-}
+      num_check "$cur" current; num_check "$tot" total
+      write_task "$id" "$label" "$cur" "$tot" "$state" "$detail"
+    else
+      id=${pos[1]}; PCT_DEFAULT=0
+      parse_token "${pos[2]}" || { echo "taskmon: bad progress '${pos[2]}' (use N | N/M | N%)" >&2; exit 1; }
+      if [[ -n $P_STATE ]]; then
+        mark_end "$id" "$P_STATE" "${pos[3]:-}"
+      else
+        upsert_progress "$id" "$P_CUR" "$P_TOT" "${pos[3]:-}"
+      fi
+    fi
+    ;;
+  *)
+    id=$cmd; verb=${pos[1]:-}
+    f=$(file_of "$id")
+    case $verb in
+      "")
+        [[ -f $f ]] && jq . "$f" || { echo "taskmon: no task '$id'" >&2; exit 1; }
+        ;;
+      inc)
+        [[ -f $f ]] || { echo "taskmon: no task '$id'" >&2; exit 1; }
+        n=${pos[2]:-1}; n=${n#+}
+        [[ $n =~ ^[0-9]+$ ]] || { echo "taskmon: N must be a number, got '$n'" >&2; exit 1; }
+        detail=${pos[3]:-}
+        cur=$(get_field "$f" current 0)
+        tot=$(get_field "$f" total 0)
+        state=$(get_field "$f" state running)
+        [[ $state == done || $state == fail ]] && state=running
+        newcur=$(awk "BEGIN{printf \"%.6g\", $cur + $n}")
+        write_task "$id" "$(get_field "$f" label "$id")" "$newcur" "$tot" "$state" "$detail"
+        ;;
+      done|fail)
+        mark_end "$id" "$verb" "${pos[2]:-}"
+        ;;
+      rm)
+        old=$(pid_of "$id")
+        if [[ -f $old ]]; then
+          kill "$(cat "$old")" 2>/dev/null || true
+          rm -f "$old"
+        fi
+        rm -f "$f"
+        ;;
+      stop)
+        old=$(pid_of "$id")
+        [[ -f $old ]] || { echo "taskmon: no watcher for '$id'" >&2; exit 1; }
+        kill "$(cat "$old")" 2>/dev/null || true
+        rm -f "$old"
+        echo "taskmon: watcher stopped ($id)"
+        ;;
+      *)
+        # progress token: taskmon <id> 3 | 3/8 | 42% [detail]   (ok/fail words too)
+        PCT_DEFAULT=0
+        parse_token "$verb" || { echo "taskmon: bad progress '$verb' (use N | N/M | N%, or a verb: inc/done/fail/rm/stop)" >&2; exit 1; }
+        if [[ -n $P_STATE ]]; then
+          mark_end "$id" "$P_STATE" "${pos[2]:-}"
+        else
+          upsert_progress "$id" "$P_CUR" "$P_TOT" "${pos[2]:-}"
+        fi
+        ;;
+    esac
+    ;;
+esac

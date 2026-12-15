@@ -69,14 +69,19 @@ t3/                           drop-in ~/.t3/userdata config (settings, keybindin
 opencode/                     drop-in ~/.config/opencode config - the GLOBAL opencode
                               config that t3code's four embedded opencode providers share
                               (custom providers, MCP servers, LSP, plugins, agents)
+plugins/opencode-taskmon/     full opencode-taskmon plugin source + the `taskmon` CLI
+                              (canonical: ~/projects/opencode-taskmon, mirrored in
+                              opencode-desktop-patches/plugins/ too)
+t3-quota-bridge/              nixos module + python bridge feeding z.ai/OpenRouter
+                              quotas to the usage-bars patch (canonical: nixos config modules/)
 ```
 
 ## what is deliberately NOT here
 
 - `~/.t3/userdata/secrets/` (provider keys), `service.json` (server password)
 - runtime state: `opencode-servers/`, `provider-processes/`, sqlite/statev2, logs, caches
-- the [opencode plugin sources](https://github.com/sophronesis/opencode-desktop-patches)
-  (claude-memory, zai-quota, taskmon, peers, tardigrade) - they live in their
+- the other four [opencode plugin sources](https://github.com/sophronesis/opencode-desktop-patches)
+  (claude-memory, zai-quota, peers, tardigrade) - they live in their
   own repos and are referenced from `opencode/opencode.json` by path
 
 This repo currently contains personal infrastructure hostnames (tailnet

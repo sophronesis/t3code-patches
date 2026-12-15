@@ -127,23 +127,65 @@ Each is its own repo, cloned to `~/projects/<name>` (or edit the paths):
 | opencode-plugin-peers | opencode-plugin-peers - ~/projects, branch v2-port (not on github) |
 | opencode-tardigrade | opencode-tardigrade - ~/projects, [github](https://github.com/sophronesis/opencode-tardigrade) (raw session-log memory) |
 
-## 5. dependencies outside this repo
+## 5. taskmon (plugin + CLI)
 
-The patched UI assumes these exist:
+[`plugins/opencode-taskmon/`](plugins/opencode-taskmon) is the complete
+plugin: progress pills for long-running jobs in the opencode UI (server
+`src/index.ts`, GUI `src/gui.tsx`, bundle `dist/gui-experimental.cjs`).
 
-- **taskmon helper** - `~/.local/bin/taskmon` (from opencode-taskmon
-  scripts/), writes `~/.local/state/taskmon/<id>.json`; feeds both the
-  opencode pill and the t3 thread-details Tasks bars
-- **t3-quota-bridge** - nixos module `modules/t3-quota-bridge.nix` + .py
-  (nixos config), serves `http://127.0.0.1:8747/quota`; `usageLimitSources`
-  in settings.json points at it, usage-bars.patch renders it as bars
-- **nix** on PATH for the MCP/LSP launchers (`nix run nixpkgs#...`)
+- wire it in `opencode/opencode.json`:
+  `{ "package": "<repo>/plugins/opencode-taskmon", "options": {} }`
+- build the GUI bundle after edits:
+  `nix shell nixpkgs#bun -c bun install && nix shell nixpkgs#bun -c bun run vite build`
+  (server-side `src/index.ts` hot-reloads; only GUI changes need the desktop
+  app restarted)
+- the CLI: `plugins/opencode-taskmon/scripts/taskmon` - put it on PATH:
+  `ln -s <repo>/plugins/opencode-taskmon/scripts/taskmon ~/.local/bin/taskmon`
+- contract: any job writes `~/.local/state/taskmon/<id>.json`
+  (`{id,label,current,total,state,detail,unit,startedAt,updatedAt}`), pill
+  + CLI + the t3 "Tasks" bars (taskmon-bars.patch) all read the same files
+
+## 6. t3-quota-bridge (usage bars data source)
+
+[`t3-quota-bridge/`](t3-quota-bridge) - the nixos module + python bridge the
+usage-bars patch renders. Serves z.ai Coding Plan (5h/weekly quota) and
+OpenRouter (key-limit percent) in T3 Code's HTTP quota source JSON on
+`127.0.0.1:8747`; each source refreshes in the background every 30s and
+keeps its last good values when upstream fails. Claude is NOT bridged - t3's
+own claude probe reports it.
+
+```nix
+# in your nixos config
+imports = [ /path/to/t3code-patches/t3-quota-bridge ];
+nyx.t3-quota-bridge.enable = true;
+```
+
+then wire once in T3 Code: Settings -> Providers -> Usage providers -> Add
+HTTP source -> `http://127.0.0.1:8747/quota` (this writes
+`usageLimitSources` into `settings.json`; the copy in [`t3/`](t3/) already
+has it). `curl 127.0.0.1:8747/` shows the served JSON by hand.
+
+keys: read from opencode's `~/.local/share/opencode/opencode.db` credential
+table (integrations `zai-coding-plan` + `openrouter`; openrouter falls back
+to claude-code-router's config). Read-only sqlite access - no secrets in this
+repo.
+
+## 7. remaining dependencies outside this repo
+
+- **nix** on PATH - the opencode config's MCP/LSP launchers (`nix run nixpkgs#...`)
+- **nix-ld** - t3code is a prebuilt electron app; on NixOS enable
+  `programs.nix-ld.enable = true` (fw16 already has it)
 - a chromium binary for the mermaid MCP (`PUPPETEER_EXECUTABLE_PATH`)
 
-## 6. keeping in sync
+## 8. keeping in sync
 
 - canonical nix packaging: `packages/t3code-unfolded/` in the nixos config -
   edit THERE, then re-copy here with the patch paths adjusted (`../../../patches/`)
+- canonical opencode-taskmon: `~/projects/opencode-taskmon` (also mirrored in
+  opencode-desktop-patches/plugins/) - edit THERE, then re-copy `src/`,
+  `dist/`, `scripts/`, `package.json`, `bun.lock`, `vite.config.ts`
+- canonical t3-quota-bridge: `modules/t3-quota-bridge{.nix,.py}` in the nixos
+  config - edit THERE, then re-copy both files
 - t3/opencode configs: these files ARE the live config locations' contents -
   re-copy after meaningful changes (settings.json is rewritten by the app on
   every toggle; only snapshot deliberately)
