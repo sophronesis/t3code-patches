@@ -123,7 +123,7 @@ Each is its own repo, cloned to `~/projects/<name>` (or edit the paths):
 |--------|------|
 | opencode-claude-memory | opencode-claude-memory (~/projects, not on github) (also mirrored in opencode-desktop-patches/plugins/) |
 | opencode-zai-quota | local (mirrored in opencode-desktop-patches/plugins/opencode-zai-quota) |
-| opencode-taskmon | local (mirrored in opencode-desktop-patches/plugins/opencode-taskmon) |
+| opencode-taskmon | **bundled in this repo**: [plugins/opencode-taskmon](plugins/opencode-taskmon) (canonical: ~/projects/opencode-taskmon) |
 | opencode-plugin-peers | opencode-plugin-peers - ~/projects, branch v2-port (not on github) |
 | opencode-tardigrade | opencode-tardigrade - ~/projects, [github](https://github.com/sophronesis/opencode-tardigrade) (raw session-log memory) |
 

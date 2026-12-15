@@ -83,6 +83,7 @@ t3-quota-bridge/              nixos module + python bridge feeding z.ai/OpenRout
 - the other four [opencode plugin sources](https://github.com/sophronesis/opencode-desktop-patches)
   (claude-memory, zai-quota, peers, tardigrade) - they live in their
   own repos and are referenced from `opencode/opencode.json` by path
+  (opencode-taskmon is bundled here, see plugins/)
 
 This repo currently contains personal infrastructure hostnames (tailnet
 hosts, self-hosted MCP endpoints) - keep it **private** unless you strip
