@@ -1,0 +1,84 @@
+# t3code-patches
+
+Source patches against the [T3 Code](https://github.com/numtide/llm-agents.nix)
+(t3code) daily builds, plus everything needed to replicate the full desktop
+setup on a fresh machine - see [INSTALL.md](INSTALL.md) for the complete
+install guide. Base: llm-agents `t3code` as of **2026-12-01** (patches rebase
+on every bump). Apply from the monorepo root:
+
+```sh
+git apply --check patches/unfold-runs.patch   # verify first
+git apply patches/unfold-runs.patch
+git apply patches/usage-bars.patch
+git apply patches/taskmon-bars.patch
+```
+
+or let nix do it: [`nix/packages/t3code-unfolded/package.nix`](nix/packages/t3code-unfolded/package.nix)
+injects all three into `t3code.unwrapped.patches` and rebuilds from source.
+Canonical source of truth for the nix packaging is
+`packages/t3code-unfolded/` in the [nixos config](https://github.com/sophronesis/nixos);
+this repo mirrors it with patch paths adjusted.
+
+## unfold-runs.patch
+
+Upstream folds every completed run into one "Worked for Xm" row - only the
+final reply stays visible, and there is no setting for it
+(`toolCallVisibility` only filters tool calls). This patch short-circuits the
+fold builder: every thought, command and tool call of a run stays listed after
+it ends, and work groups inside a run start expanded (clicking one collapses
+it).
+
+- file: `packages/session-ui/src/components/message-timeline.tsx` (fold builder)
+
+## usage-bars.patch
+
+Subscription limits as bars everywhere:
+
+- **Usage -> Limits**: http quota accounts (fed by a local
+  [t3-quota-bridge](#related-outside-this-repo) endpoint serving z.ai +
+  OpenRouter) get the same big pooled bars as codex/claude, instead of the
+  text card
+- **thread details card**: EVERY subscription at once (native providers +
+  bridge accounts) as small bars grouped per provider
+- http quota accounts may set `accentColor` (#rrggbb) and `iconDriver`
+  (logo), and their windows keep `windowDurationMins` (pace tick)
+- drops the ClaudeDriver capabilities-probe TTL 5min -> 30s so claude bars
+  follow the 60s provider health refresh
+
+- files: `packages/server/src/...` (HttpQuotaAccount), client usage/limits UI
+
+## taskmon-bars.patch
+
+"Tasks" item in the thread details card (default-visible, LAST section below
+Context window): progress bars for long-running jobs tracked by the
+[opencode-taskmon](https://github.com/sophronesis/opencode-taskmon) pill -
+bars are read from `~/.local/state/taskmon/*.json` via a new `taskmon.list`
+server RPC (rate / ETA / stale, refreshed every 2.5s).
+
+- new server RPC: contracts `taskmon.ts` + `apps/server/src/taskmon.ts`;
+  a new RPC must also go into the two exhaustive maps
+  `RpcAuthorization.ts` (RPC_REQUIRED_SCOPES) and `RpcInstrumentation.ts`
+- client: `serverEnvironment.taskmonList` + thread-details items
+
+## repo layout
+
+```
+patches/                      the three source patches (canonical: nixos config packages/t3code-unfolded/)
+nix/packages/t3code-unfolded/ standalone nix package wrapping llm-agents t3code with the patches
+t3/                           drop-in ~/.t3/userdata config (settings, keybindings, theme)
+opencode/                     drop-in ~/.config/opencode config - the GLOBAL opencode
+                              config that t3code's four embedded opencode providers share
+                              (custom providers, MCP servers, LSP, plugins, agents)
+```
+
+## what is deliberately NOT here
+
+- `~/.t3/userdata/secrets/` (provider keys), `service.json` (server password)
+- runtime state: `opencode-servers/`, `provider-processes/`, sqlite/statev2, logs, caches
+- the [opencode plugin sources](https://github.com/sophronesis/opencode-desktop-patches)
+  (claude-memory, zai-quota, taskmon, peers, tardigrade) - they live in their
+  own repos and are referenced from `opencode/opencode.json` by path
+
+This repo currently contains personal infrastructure hostnames (tailnet
+hosts, self-hosted MCP endpoints) - keep it **private** unless you strip
+those first.

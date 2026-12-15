@@ -1,0 +1,679 @@
+t3code-unfolded: taskmon job progress bars in the thread details card.
+
+- new `taskmon.list` server RPC reads the taskmon status files
+  (~/.local/state/taskmon/<id>.json, or $TASKMON_DIR) - the same contract the
+  opencode taskmon pill and the `taskmon` helper use. the server computes a
+  smoothed rate over the last 2 min of distinct updates (whole-run rate as
+  fallback), the ETA, and `stale` for a running job silent for 60s. finished
+  and stale jobs drop out 5 min after their last update; older files are
+  skipped by mtime without being read. `fail` and `failed` both mean failed.
+- the thread details card gets a "Tasks" item, the last section (below the
+  context window; on by default, toggled from the card's right-click menu
+  like the others): one bar per job, green while running, amber when stale,
+  red when failed, a pulsing striped band when the job has no total. a second line gives progress · rate · ETA/state · detail
+  (hidden when the card is short on room), the tooltip the full numbers.
+  polled every 2.5s while the card shows it.
+
+diff --git a/apps/server/src/auth/RpcAuthorization.ts b/apps/server/src/auth/RpcAuthorization.ts
+index 3c05f45c..300213a7 100644
+--- a/apps/server/src/auth/RpcAuthorization.ts
++++ b/apps/server/src/auth/RpcAuthorization.ts
+@@ -124,6 +124,8 @@ export const RPC_REQUIRED_SCOPES = {
+   // Thread load balancing reads host load, so it needs thread scope rather than diagnostics scope.
+   [WS_METHODS.serverGetHostResources]: AuthOrchestrationReadScope,
+   [WS_METHODS.serverGetProcessResourceHistory]: AuthDiagnosticsReadScope,
++  // Job progress from the host's taskmon status files, shown beside a thread like host load.
++  [WS_METHODS.taskmonList]: AuthOrchestrationReadScope,
+   [WS_METHODS.serverGetResourceTelemetryHistory]: AuthDiagnosticsReadScope,
+   [WS_METHODS.serverRetryResourceTelemetry]: AuthDiagnosticsReadScope,
+   [WS_METHODS.serverGetUsageSummary]: AuthDiagnosticsReadScope,
+diff --git a/apps/server/src/observability/RpcInstrumentation.ts b/apps/server/src/observability/RpcInstrumentation.ts
+index 33e53f64..a269b87e 100644
+--- a/apps/server/src/observability/RpcInstrumentation.ts
++++ b/apps/server/src/observability/RpcInstrumentation.ts
+@@ -97,6 +97,7 @@ const RPC_AGGREGATES = {
+   [WS_METHODS.serverGetProcessDiagnostics]: "server",
+   [WS_METHODS.serverGetHostResources]: "server",
+   [WS_METHODS.serverGetProcessResourceHistory]: "server",
++  [WS_METHODS.taskmonList]: "server",
+   [WS_METHODS.serverGetResourceTelemetryHistory]: "server",
+   [WS_METHODS.serverRetryResourceTelemetry]: "server",
+   [WS_METHODS.serverCheckOtlpEndpoint]: "server",
+@@ -284,6 +285,7 @@ const RPC_METHODS_WITH_TRACING_DISABLED: ReadonlySet<string> = new Set([
+   WS_METHODS.serverGetTraceDiagnostics,
+   WS_METHODS.serverGetProcessDiagnostics,
+   WS_METHODS.serverGetProcessResourceHistory,
++  WS_METHODS.taskmonList,
+   WS_METHODS.serverSignalProcess,
+ ]);
+ 
+diff --git a/apps/server/src/taskmon.ts b/apps/server/src/taskmon.ts
+new file mode 100644
+index 00000000..9a94ec7a
+--- /dev/null
++++ b/apps/server/src/taskmon.ts
+@@ -0,0 +1,159 @@
++import type { TaskmonListResult, TaskmonTask, TaskmonTaskState } from "@t3tools/contracts";
++import * as Effect from "effect/Effect";
++import { readdir, readFile, stat } from "node:fs/promises";
++import { homedir } from "node:os";
++import { join } from "node:path";
++
++/**
++ * Jobs publish progress as `<id>.json` status files, the contract the opencode taskmon pill and
++ * the `taskmon` helper share:
++ *   { id, label, current, total, state?, detail?, unit?, startedAt?, updatedAt? }
++ * The files are the source of truth; removing one removes the job.
++ */
++const statusDir = () => process.env.TASKMON_DIR || join(homedir(), ".local/state/taskmon");
++
++/** A running job whose file stopped changing. */
++const STALE_MS = 60_000;
++/** Finished (done/failed) and stale jobs drop out this long after their last update. */
++const HIDE_MS = 5 * 60_000;
++/** The smoothed rate covers this much recent history, and at most this many updates. */
++const RATE_WINDOW_MS = 120_000;
++const RATE_MAX_SAMPLES = 30;
++
++interface RawTask {
++  readonly id: string;
++  readonly label: string;
++  readonly current: number;
++  readonly total: number;
++  readonly state: string;
++  readonly detail: string;
++  readonly unit: string;
++  readonly startedAt: number | null;
++  readonly updatedAt: number;
++}
++
++interface Sample {
++  readonly t: number;
++  readonly current: number;
++}
++
++/** Distinct updates per job, keyed by their own `updatedAt`, so a poll rate never skews the rate. */
++const samples = new Map<string, Sample[]>();
++
++const finite = (value: unknown): number | null =>
++  typeof value === "number" && Number.isFinite(value) ? value : null;
++
++function smoothedRate(id: string, updatedAt: number, current: number): number | null {
++  const list = samples.get(id) ?? [];
++  const last = list.at(-1);
++  if (last === undefined || updatedAt > last.t) {
++    // A job that went backwards was restarted: its old history says nothing about the new run.
++    if (last !== undefined && current < last.current) list.length = 0;
++    list.push({ t: updatedAt, current });
++  }
++  while (
++    list.length > RATE_MAX_SAMPLES ||
++    (list.length > 2 && list[list.length - 1]!.t - list[0]!.t > RATE_WINDOW_MS)
++  ) {
++    list.shift();
++  }
++  samples.set(id, list);
++  if (list.length < 2) return null;
++  const first = list[0]!;
++  const newest = list[list.length - 1]!;
++  const seconds = (newest.t - first.t) / 1000;
++  return seconds > 0 ? (newest.current - first.current) / seconds : null;
++}
++
++async function readTask(path: string, minMtimeMs: number): Promise<RawTask | null> {
++  try {
++    const info = await stat(path);
++    // Most files in the folder are long finished; skip them without reading.
++    if (info.mtimeMs < minMtimeMs) return null;
++    const raw = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
++    if (typeof raw.id !== "string" || raw.id.length === 0) return null;
++    const current = finite(raw.current) ?? 0;
++    return {
++      id: raw.id,
++      label: typeof raw.label === "string" && raw.label.length > 0 ? raw.label : raw.id,
++      current,
++      total: finite(raw.total) ?? 0,
++      state: typeof raw.state === "string" ? raw.state : "running",
++      detail: typeof raw.detail === "string" ? raw.detail : "",
++      unit: typeof raw.unit === "string" ? raw.unit : "",
++      startedAt: finite(raw.startedAt),
++      updatedAt: finite(raw.updatedAt) ?? info.mtimeMs,
++    };
++  } catch {
++    // Removed between the listing and the read, or caught half-written.
++    return null;
++  }
++}
++
++function toTask(raw: RawTask, now: number): TaskmonTask {
++  const startedAt = raw.startedAt ?? raw.updatedAt;
++  const finished = raw.state === "done" || raw.state === "failed" || raw.state === "fail";
++  // A finished job's clock stopped at its last update.
++  const elapsedMs = Math.max(0, (finished ? raw.updatedAt : now) - startedAt);
++  const recent = smoothedRate(raw.id, raw.updatedAt, raw.current);
++  const runMs = raw.updatedAt - startedAt;
++  const wholeRun = runMs > 500 && raw.current > 0 ? raw.current / (runMs / 1000) : null;
++  const rate = recent ?? wholeRun;
++  const total = raw.total > 0 ? raw.total : 0;
++  let state: TaskmonTaskState = !finished ? "running" : raw.state === "done" ? "done" : "failed";
++  if (state === "running" && now - raw.updatedAt > STALE_MS) state = "stale";
++  const etaMs =
++    state === "running" && rate !== null && rate > 0 && total > 0 && raw.current < total
++      ? ((total - raw.current) / rate) * 1000
++      : null;
++  return {
++    id: raw.id,
++    label: raw.label,
++    state,
++    current: raw.current,
++    total,
++    percent: total > 0 ? Math.max(0, Math.min(100, (raw.current / total) * 100)) : null,
++    rate: rate !== null && Number.isFinite(rate) ? rate : null,
++    etaMs: etaMs !== null && Number.isFinite(etaMs) ? etaMs : null,
++    elapsedMs,
++    detail: raw.detail,
++    unit: raw.unit,
++    updatedAt: raw.updatedAt,
++  };
++}
++
++const STATE_ORDER: Record<TaskmonTaskState, number> = { running: 0, stale: 1, failed: 2, done: 3 };
++
++async function readTasks(): Promise<TaskmonListResult> {
++  const now = Date.now();
++  const dir = statusDir();
++  let names: string[];
++  try {
++    names = (await readdir(dir)).filter((name) => name.endsWith(".json"));
++  } catch {
++    samples.clear();
++    return { tasks: [] };
++  }
++  // A file older than the hide window can only hold a finished or stale job, which is hidden.
++  const minMtimeMs = now - HIDE_MS - STALE_MS;
++  const raws = (await Promise.all(names.map((name) => readTask(join(dir, name), minMtimeMs)))).filter(
++    (raw): raw is RawTask => raw !== null,
++  );
++  const live = new Set(raws.map((raw) => raw.id));
++  for (const id of samples.keys()) if (!live.has(id)) samples.delete(id);
++  const tasks = raws
++    .map((raw) => toTask(raw, now))
++    .filter((task) => task.state === "running" || now - task.updatedAt < HIDE_MS)
++    // Running jobs by name, so rows don't trade places on every update; the rest newest first.
++    .sort(
++      (a, b) =>
++        STATE_ORDER[a.state] - STATE_ORDER[b.state] ||
++        (a.state === "running"
++          ? a.label.localeCompare(b.label)
++          : b.updatedAt - a.updatedAt || a.label.localeCompare(b.label)),
++    );
++  return { tasks };
++}
++
++/** Never fails: an unreadable folder or file reads as no jobs. */
++export const listTaskmonTasks: Effect.Effect<TaskmonListResult> = Effect.promise(readTasks);
+diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
+index 645942fb..d1286a3e 100644
+--- a/apps/server/src/ws.ts
++++ b/apps/server/src/ws.ts
+@@ -11,6 +11,7 @@ import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
+ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
+ import * as PeerLinks from "./peer/PeerLinks.ts";
+ import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
++import { listTaskmonTasks } from "./taskmon.ts";
+ 
+ import * as DateTime from "effect/DateTime";
+ import * as Duration from "effect/Duration";
+@@ -2884,6 +2885,7 @@ export const layerWsRpc = (
+         [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
+         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
+           processResourceMonitor.readHistory(input),
++        [WS_METHODS.taskmonList]: (_input) => listTaskmonTasks,
+         [WS_METHODS.serverGetResourceTelemetryHistory]: (input) =>
+           resourceTelemetry.readHistory(input),
+         [WS_METHODS.serverGetUsageSummary]: (input) => usage.readSummary(input),
+diff --git a/apps/web/src/components/chat/ThreadDetailsPanel.tsx b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+index 32de4347..1e6c8d1c 100644
+--- a/apps/web/src/components/chat/ThreadDetailsPanel.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
+@@ -34,6 +34,7 @@ import {
+   type ThreadDetailsUsageInput,
+ } from "./ThreadDetailsUsage";
+ import { ThreadDetailsItemsMenuItems } from "./ThreadDetailsItemsMenu";
++import { ThreadDetailsTasks } from "./ThreadDetailsTasks";
+ import { resolveThreadDetailsVisibility, THREAD_DETAILS_ITEMS } from "./threadDetailsItems";
+ import { useClientSettings } from "../../hooks/useSettings";
+ import { useProject, useServerConfigs } from "../../state/entities";
+@@ -333,6 +334,13 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+                 <ThreadDetailsContext usage={props.usage.contextWindow} />
+               ) : null}
+ 
++              {visible.tasks ? (
++                <ThreadDetailsTasks
++                  environmentId={props.environmentId}
++                  compact={density !== "full"}
++                />
++              ) : null}
++
+               {/* Shown only when no section above has content, so an emptied card can be refilled. */}
+               <div className="p-2 group-has-[>section>:last-child:not(:empty)]/details-items:hidden">
+                 <ThreadDetailsControl
+diff --git a/apps/web/src/components/chat/ThreadDetailsTasks.tsx b/apps/web/src/components/chat/ThreadDetailsTasks.tsx
+new file mode 100644
+index 00000000..49b6e805
+--- /dev/null
++++ b/apps/web/src/components/chat/ThreadDetailsTasks.tsx
+@@ -0,0 +1,278 @@
++import type { EnvironmentId, TaskmonTask } from "@t3tools/contracts";
++import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
++import { useGT } from "gt-react";
++import { useState } from "react";
++
++import { cn } from "../../lib/utils";
++import { useEnvironmentQuery } from "../../state/query";
++import { serverEnvironment } from "../../state/server";
++import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
++import { ThreadDetailsSection } from "./ThreadDetailsSection";
++import { THREAD_DETAILS_PANEL_ICON_CLASS } from "./threadDetailsPanelStyles";
++
++/** Rows shown before the rest fold behind a "more" row. */
++const VISIBLE_TASKS = 5;
++
++type TaskTone = "running" | "warning" | "error" | "done";
++
++const toneOf = (task: TaskmonTask): TaskTone =>
++  task.state === "failed"
++    ? "error"
++    : task.state === "stale"
++      ? "warning"
++      : task.state === "done"
++        ? "done"
++        : "running";
++
++const TONE_COLOR: Record<TaskTone, string> = {
++  running: "var(--success)",
++  warning: "var(--warning)",
++  error: "var(--error)",
++  done: "var(--muted-foreground)",
++};
++
++// Counted things print as bare numbers; any other unit is printed after the amount.
++const PLAIN_UNITS = new Set([
++  "",
++  "it",
++  "iter",
++  "iteration",
++  "iterations",
++  "count",
++  "item",
++  "items",
++  "step",
++  "steps",
++  "stage",
++  "stages",
++  "file",
++  "files",
++  "test",
++  "tests",
++  "pkg",
++  "pkgs",
++]);
++
++const isBytes = (unit: string) => unit === "B" || unit === "bytes";
++
++function formatBytes(value: number): string {
++  if (value < 1024) return `${Math.round(value)} B`;
++  const units = ["KB", "MB", "GB", "TB"];
++  let scaled = value;
++  let index = -1;
++  while (scaled >= 1024 && index < units.length - 1) {
++    scaled /= 1024;
++    index++;
++  }
++  return `${scaled >= 100 ? scaled.toFixed(0) : scaled.toFixed(1)} ${units[index]}`;
++}
++
++function formatNumber(value: number): string {
++  if (value >= 1e6) return `${(value / 1e6).toFixed(1)}M`;
++  if (value >= 1e4) return `${(value / 1e3).toFixed(1)}k`;
++  if (value >= 100 || Number.isInteger(value)) return value.toFixed(0);
++  return value.toFixed(1);
++}
++
++function formatAmount(value: number, unit: string): string {
++  if (isBytes(unit)) return formatBytes(value);
++  if (PLAIN_UNITS.has(unit)) return formatNumber(value);
++  return `${formatNumber(value)} ${unit}`;
++}
++
++function formatRate(task: TaskmonTask): string | null {
++  if (task.rate === null || task.rate <= 0) return null;
++  if (isBytes(task.unit)) return `${formatBytes(task.rate)}/s`;
++  if (PLAIN_UNITS.has(task.unit)) return `${formatNumber(task.rate)}/s`;
++  return `${formatNumber(task.rate)} ${task.unit}/s`;
++}
++
++/** Seconds under 90s, minutes under 90m, then hours and minutes. */
++function formatSpan(ms: number): string {
++  const seconds = Math.max(0, Math.round(ms / 1000));
++  if (seconds < 90) return `${seconds}s`;
++  const minutes = Math.round(seconds / 60);
++  if (minutes < 90) return `${minutes}m`;
++  const hours = Math.floor(minutes / 60);
++  if (hours < 48) return `${hours}h ${minutes % 60}m`;
++  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
++}
++
++function formatProgress(task: TaskmonTask): string {
++  return task.total > 0
++    ? `${formatAmount(task.current, task.unit)} / ${formatAmount(task.total, task.unit)}`
++    : formatAmount(task.current, task.unit);
++}
++
++/**
++ * Long-running jobs from the host's taskmon status files (the opencode taskmon pill's source):
++ * one bar per job, green while running, amber when its updates stop, red when it failed.
++ */
++export function ThreadDetailsTasks({
++  environmentId,
++  compact,
++}: {
++  readonly environmentId: EnvironmentId;
++  /** Drops each job's second line when the card is short on room. */
++  readonly compact: boolean;
++}) {
++  const gt = useGT();
++  const [expanded, setExpanded] = useState(false);
++  const query = useEnvironmentQuery(serverEnvironment.taskmonList({ environmentId, input: {} }));
++  const tasks = query.data?.tasks ?? [];
++  if (tasks.length === 0) return null;
++  const shown = expanded ? tasks : tasks.slice(0, VISIBLE_TASKS);
++  const running = tasks.filter((task) => task.state === "running").length;
++
++  return (
++    <ThreadDetailsSection
++      headingId="thread-details-tasks-heading"
++      title={gt("Tasks", { $context: "thread details section: long-running job progress" })}
++      actions={
++        running > 0 ? (
++          <span className="text-2xs text-muted-foreground tabular-nums">
++            {gt("{running} running", { running })}
++          </span>
++        ) : null
++      }
++    >
++      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
++        {shown.map((task) => (
++          <TaskRow key={task.id} task={task} compact={compact} />
++        ))}
++        {tasks.length > VISIBLE_TASKS ? (
++          <button
++            type="button"
++            onClick={() => setExpanded((value) => !value)}
++            className="col-span-3 flex h-6 items-center gap-1 rounded-lg px-2.5 text-muted-foreground outline-none hover:bg-black/[0.035] hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring dark:hover:bg-white/[0.08]"
++          >
++            {expanded ? (
++              <ChevronUpIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
++            ) : (
++              <ChevronDownIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
++            )}
++            {expanded
++              ? gt("Show fewer")
++              : gt("{count} more", { count: tasks.length - VISIBLE_TASKS })}
++          </button>
++        ) : null}
++      </div>
++    </ThreadDetailsSection>
++  );
++}
++
++function TaskRow({ task, compact }: { readonly task: TaskmonTask; readonly compact: boolean }) {
++  const gt = useGT();
++  const tone = toneOf(task);
++  const percent = task.percent === null ? null : Math.floor(task.percent);
++  const value =
++    task.state === "failed"
++      ? gt("failed", { $context: "taskmon job state" })
++      : task.state === "done"
++        ? gt("done", { $context: "taskmon job state" })
++        : percent !== null
++          ? `${percent}%`
++          : formatAmount(task.current, task.unit);
++  const rate = formatRate(task);
++  const quietMs = Date.now() - task.updatedAt;
++  const status =
++    task.state === "running"
++      ? task.etaMs !== null
++        ? gt("{duration} left", { duration: formatSpan(task.etaMs) })
++        : null
++      : task.state === "stale"
++        ? gt("no updates for {duration}", { duration: formatSpan(quietMs) })
++        : task.state === "failed"
++          ? gt("failed after {duration}", { duration: formatSpan(task.elapsedMs) })
++          : gt("took {duration}", { duration: formatSpan(task.elapsedMs) });
++  const summary = [
++    formatProgress(task),
++    task.state === "running" ? rate : null,
++    status,
++    task.detail || null,
++  ].filter((part): part is string => part !== null && part.length > 0);
++
++  return (
++    <Tooltip>
++      <TooltipTrigger
++        render={
++          <div
++            tabIndex={0}
++            aria-label={gt("{label}: {value}", { label: task.label, value })}
++            className="col-span-3 grid grid-cols-subgrid items-center rounded-lg px-2.5 py-1 outline-none cursor-default hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]"
++          />
++        }
++      >
++        <span className="max-w-28 truncate text-muted-foreground">{task.label}</span>
++        <TaskBar task={task} tone={tone} />
++        <span
++          className={cn(
++            "text-end font-medium tabular-nums",
++            tone === "error"
++              ? "text-error-foreground"
++              : tone === "warning"
++                ? "text-warning-foreground"
++                : tone === "done"
++                  ? "text-muted-foreground"
++                  : "text-foreground/80",
++          )}
++        >
++          {value}
++        </span>
++        {compact ? null : (
++          <span className="col-span-3 mt-0.5 truncate text-2xs text-muted-foreground/80 tabular-nums">
++            {summary.join(" · ")}
++          </span>
++        )}
++      </TooltipTrigger>
++      {/* Rows sit 8px inside the card; clear its edge instead of overlapping it. */}
++      <TooltipPopup side="left" sideOffset={16}>
++        <div className="flex max-w-80 flex-col gap-0.5">
++          <span className="text-foreground">{task.label}</span>
++          <span className="text-muted-foreground tabular-nums">
++            {formatProgress(task)}
++            {task.percent !== null ? ` · ${task.percent.toFixed(1)}%` : null}
++            {rate && task.state === "running" ? ` · ${rate}` : null}
++          </span>
++          {status ? <span className="text-muted-foreground">{status}</span> : null}
++          {task.state === "running" ? (
++            <span className="text-muted-foreground">
++              {gt("running for {duration}", { duration: formatSpan(task.elapsedMs) })}
++            </span>
++          ) : null}
++          {task.detail ? (
++            <span className="break-words text-muted-foreground">{task.detail}</span>
++          ) : null}
++          {task.id !== task.label ? (
++            <span className="font-mono text-2xs text-muted-foreground/80">{task.id}</span>
++          ) : null}
++        </div>
++      </TooltipPopup>
++    </Tooltip>
++  );
++}
++
++/** The usage bars' shape: a tinted fill, or a pulsing striped band when the job has no total. */
++function TaskBar({ task, tone }: { readonly task: TaskmonTask; readonly tone: TaskTone }) {
++  const color = TONE_COLOR[tone];
++  const fill = task.state === "done" ? 100 : task.percent;
++  return (
++    <span className="relative h-4 min-w-0 overflow-hidden rounded-[5px] bg-muted">
++      {fill === null ? (
++        <span
++          aria-hidden
++          className={cn("absolute inset-0 opacity-30", task.state === "running" && "animate-pulse")}
++          style={{
++            backgroundImage: `repeating-linear-gradient(135deg, transparent 0 3px, ${color} 3px 6px)`,
++          }}
++        />
++      ) : fill > 0 ? (
++        <span
++          aria-hidden
++          className="absolute inset-y-0 left-0 opacity-40 transition-[width] duration-700 ease-out"
++          style={{ width: `${fill}%`, backgroundColor: color }}
++        />
++      ) : null}
++    </span>
++  );
++}
+diff --git a/apps/web/src/components/chat/threadDetailsItems.ts b/apps/web/src/components/chat/threadDetailsItems.ts
+index 9f8f0544..36beb96b 100644
+--- a/apps/web/src/components/chat/threadDetailsItems.ts
++++ b/apps/web/src/components/chat/threadDetailsItems.ts
+@@ -27,6 +27,11 @@ export const THREAD_DETAILS_ITEMS = [
+   { id: "sideChats", label: msg("Side chats"), defaultVisible: true },
+   { id: "usage", label: msg("Usage limits"), defaultVisible: false },
+   { id: "context", label: msg("Context window"), defaultVisible: false },
++  {
++    id: "tasks",
++    label: msg("Tasks", { $context: "thread details item: long-running job progress" }),
++    defaultVisible: true,
++  },
+ ] as const;
+ 
+ export type ThreadDetailsItemId = (typeof THREAD_DETAILS_ITEMS)[number]["id"];
+diff --git a/packages/client-runtime/src/state/server.ts b/packages/client-runtime/src/state/server.ts
+index 492a9e92..fcd8edb8 100644
+--- a/packages/client-runtime/src/state/server.ts
++++ b/packages/client-runtime/src/state/server.ts
+@@ -1654,6 +1654,14 @@ export function createServerEnvironmentAtoms<R, E>(
+       refreshIntervalMs: 5_000,
+       idleTtlMs: 0,
+     }),
++    /** Job progress from the host's taskmon status files, polled while a card shows it. */
++    taskmonList: createEnvironmentRpcQueryAtomFamily(runtime, {
++      label: "environment-data:server:taskmon-list",
++      tag: WS_METHODS.taskmonList,
++      staleTimeMs: 2_000,
++      refreshIntervalMs: 2_500,
++      idleTtlMs: 0,
++    }),
+     scheduledTaskWebhookDeliveries: createEnvironmentRpcQueryAtomFamily(runtime, {
+       label: "environment-data:server:scheduled-task:webhook-deliveries",
+       tag: WS_METHODS.scheduledTasksListWebhookDeliveries,
+diff --git a/packages/contracts/src/index.ts b/packages/contracts/src/index.ts
+index 58863aae..1fee8d3f 100644
+--- a/packages/contracts/src/index.ts
++++ b/packages/contracts/src/index.ts
+@@ -71,6 +71,7 @@ export * from "./milestones.ts";
+ export * from "./workflow.ts";
+ export * from "./worktreeMcp.ts";
+ export * from "./resourceTelemetry.ts";
++export * from "./taskmon.ts";
+ export * from "./rpc.ts";
+ export * from "./worktreeSetup.ts";
+ export * from "./secretRequest.ts";
+diff --git a/packages/contracts/src/rpc.ts b/packages/contracts/src/rpc.ts
+index f99279b9..c348a529 100644
+--- a/packages/contracts/src/rpc.ts
++++ b/packages/contracts/src/rpc.ts
+@@ -489,6 +489,7 @@ import {
+ } from "./sourceControl.ts";
+ import { VcsError } from "./vcs.ts";
+ import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
++import { TaskmonListInput, TaskmonListResult } from "./taskmon.ts";
+ 
+ export const WS_METHODS = {
+   projectsListEntries: "projects.listEntries",
+@@ -633,6 +634,7 @@ export const WS_METHODS = {
+   serverGetProcessDiagnostics: "server.getProcessDiagnostics",
+   serverGetHostResources: "server.getHostResources",
+   serverGetProcessResourceHistory: "server.getProcessResourceHistory",
++  taskmonList: "taskmon.list",
+   serverGetResourceTelemetryHistory: "server.getResourceTelemetryHistory",
+   serverRetryResourceTelemetry: "server.retryResourceTelemetry",
+   serverCheckOtlpEndpoint: "server.checkOtlpEndpoint",
+@@ -1158,6 +1160,12 @@ const WsServerGetProcessResourceHistoryRpc = Rpc.make(WS_METHODS.serverGetProces
+   error: EnvironmentAuthorizationError,
+ });
+ 
++const WsTaskmonListRpc = Rpc.make(WS_METHODS.taskmonList, {
++  payload: TaskmonListInput,
++  success: TaskmonListResult,
++  error: EnvironmentAuthorizationError,
++});
++
+ const WsServerGetResourceTelemetryHistoryRpc = Rpc.make(
+   WS_METHODS.serverGetResourceTelemetryHistory,
+   {
+@@ -2571,6 +2579,7 @@ export const WsRpcGroup = RpcGroup.make(
+   WsServerGetProcessDiagnosticsRpc,
+   WsServerGetHostResourcesRpc,
+   WsServerGetProcessResourceHistoryRpc,
++  WsTaskmonListRpc,
+   WsServerGetResourceTelemetryHistoryRpc,
+   WsServerRetryResourceTelemetryRpc,
+   WsServerCheckOtlpEndpointRpc,
+diff --git a/packages/contracts/src/taskmon.ts b/packages/contracts/src/taskmon.ts
+new file mode 100644
+index 00000000..d3914004
+--- /dev/null
++++ b/packages/contracts/src/taskmon.ts
+@@ -0,0 +1,41 @@
++import * as Schema from "effect/Schema";
++
++/**
++ * Long-running jobs published through the `taskmon` status files
++ * (`~/.local/state/taskmon/<id>.json`, or `$TASKMON_DIR`), the same files the opencode taskmon
++ * pill reads. Any job can write one: `{ id, label, current, total, state?, detail?, unit?,
++ * startedAt?, updatedAt? }`.
++ */
++export const TaskmonTaskState = Schema.Literals(["running", "stale", "done", "failed"]);
++export type TaskmonTaskState = typeof TaskmonTaskState.Type;
++
++export const TaskmonTask = Schema.Struct({
++  id: Schema.String,
++  label: Schema.String,
++  /** `stale` is a running job whose file has not changed for a minute. */
++  state: TaskmonTaskState,
++  current: Schema.Number,
++  /** 0 when the job has no known total. */
++  total: Schema.Number,
++  /** 0 to 100, null without a total. */
++  percent: Schema.NullOr(Schema.Number),
++  /** Units per second over the recent updates, or over the whole run when there are too few. */
++  rate: Schema.NullOr(Schema.Number),
++  /** Only for a running job with a total and a positive rate. */
++  etaMs: Schema.NullOr(Schema.Number),
++  elapsedMs: Schema.Number,
++  detail: Schema.String,
++  unit: Schema.String,
++  /** Epoch milliseconds of the job's last update. */
++  updatedAt: Schema.Number,
++});
++export type TaskmonTask = typeof TaskmonTask.Type;
++
++export const TaskmonListInput = Schema.Struct({});
++export type TaskmonListInput = typeof TaskmonListInput.Type;
++
++export const TaskmonListResult = Schema.Struct({
++  /** Running first, then stale, failed, done. Finished and stale jobs drop out after 5 minutes. */
++  tasks: Schema.Array(TaskmonTask),
++});
++export type TaskmonListResult = typeof TaskmonListResult.Type;

@@ -1,0 +1,592 @@
+t3code-unfolded: subscription limits as bars everywhere.
+
+- HTTP quota source accounts (t3-quota-bridge) pool like providers on
+  Usage -> Limits, so they draw the same big bars instead of the text card.
+  Each account gets a pseudo driver of its own (one pool each); the optional
+  accentColor / iconDriver account fields pick its bar color and logo.
+- HTTP quota windows keep windowDurationMins, which places the pace tick.
+- the thread details usage section shows every subscription at once, grouped
+  per provider / quota account, each window as a small copy of the big bars
+  (tinted fill, striped refill, pace tick, reset pill). the row tooltip
+  gives the pace gap: "Under pace by 12% · 59% of the window left".
+- the claude usage probe cache drops from 5 min to 30s, so claude bars
+  refresh as often as the provider health interval (set to 60s in settings).
+
+- a quota account with a `driver` reaches clients as a hub account of that
+  driver (models: [] keeps it out of hub routing), so the mobile app, which
+  only draws provider and hub pools, shows it as bars too. it carries
+  label / accentColor / iconDriver, which the patched web client uses to give
+  it its own pool exactly as before.
+
+diff --git a/apps/server/src/provider/Drivers/ClaudeDriver.ts b/apps/server/src/provider/Drivers/ClaudeDriver.ts
+index e97a9988..9892032f 100644
+--- a/apps/server/src/provider/Drivers/ClaudeDriver.ts
++++ b/apps/server/src/provider/Drivers/ClaudeDriver.ts
+@@ -70,7 +70,9 @@ import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
+ const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
+ 
+ const DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
+-const CAPABILITIES_PROBE_TTL = Duration.minutes(5);
++// Local patch: 30s instead of 5min so usage bars follow a 1-minute provider
++// health interval (a TTL >= the interval would serve every other check from cache).
++const CAPABILITIES_PROBE_TTL = Duration.seconds(30);
+ 
+ const withoutUsage = (capabilities: ClaudeCapabilitiesProbe): ClaudeCapabilitiesProbe => {
+   const result = { ...capabilities };
+diff --git a/apps/server/src/usage/UsageLimitSources.ts b/apps/server/src/usage/UsageLimitSources.ts
+index e5d0d7f2..fcdd1cd7 100644
+--- a/apps/server/src/usage/UsageLimitSources.ts
++++ b/apps/server/src/usage/UsageLimitSources.ts
+@@ -188,9 +188,28 @@ export const make = Effect.gen(function* () {
+           Effect.timeout("10 seconds"),
+           Effect.result,
+         );
+-      return result._tag === "Success"
+-        ? { ...base, accounts: [], quotaAccounts: result.success.accounts }
+-        : { ...base, accounts: [], error: "Could not read the HTTP quota source." };
++      if (result._tag !== "Success") {
++        return { ...base, accounts: [], error: "Could not read the HTTP quota source." };
++      }
++      // Local patch: a quota account with a `driver` goes out as a hub account, which every
++      // client (the mobile app too) draws as bars. `models: []` keeps it out of hub routing.
++      const quotaAccounts = result.success.accounts.filter((account) => !account.driver);
++      const accounts = result.success.accounts.flatMap((account) =>
++        account.driver
++          ? [
++              {
++                id: account.label,
++                driver: account.driver,
++                models: [],
++                label: account.label,
++                ...(account.accentColor ? { accentColor: account.accentColor } : {}),
++                ...(account.iconDriver ? { iconDriver: account.iconDriver } : {}),
++                usageLimits: { checkedAt, windows: account.windows },
++              },
++            ]
++          : [],
++      );
++      return { ...base, accounts, ...(quotaAccounts.length > 0 ? { quotaAccounts } : {}) };
+     }
+     if (managementKey.length === 0) {
+       return { ...base, accounts: [], error: missingManagementKey(config) };
+diff --git a/apps/web/src/components/chat/ThreadDetailsUsage.logic.ts b/apps/web/src/components/chat/ThreadDetailsUsage.logic.ts
+index 45cbb68e..0431fe88 100644
+--- a/apps/web/src/components/chat/ThreadDetailsUsage.logic.ts
++++ b/apps/web/src/components/chat/ThreadDetailsUsage.logic.ts
+@@ -6,12 +6,14 @@ import {
+   type UsageLimitSourceSnapshots,
+ } from "@t3tools/contracts";
+ import {
++  collectHttpQuotaAccounts,
+   collectLimitAccounts,
+   collectLimitPools,
+   collectProviderUsageLimits,
+   displayLimitWindows,
+   hubRoutes,
+   instanceHubs,
++  type LimitPool,
+   type LimitPoolWindow,
+ } from "@t3tools/shared/usageLimits";
+ import { limitsNotice } from "@t3tools/shared/usageLimitsCopy";
+@@ -45,6 +47,30 @@ export function resolveThreadDetailsLimits(
+   return hubPool(provider.driver, model, providers, hubs, now) ?? { kind: "instance", limits: own };
+ }
+ 
++/**
++ * Every subscription's limits at once, whichever provider the thread uses: the same pools as the
++ * usage page, HTTP quota accounts included.
++ */
++export function resolveThreadDetailsPools(
++  providers: readonly ServerProvider[],
++  sources: UsageLimitSourceSnapshots,
++  now: number,
++): readonly LimitPool[] {
++  const presentations = new Map([
++    [
++      CARD_ENVIRONMENT,
++      {
++        entry: { target: { label: "" } },
++        serverConfig: { providers, usageLimitSources: sources },
++      },
++    ],
++  ]);
++  return collectLimitPools(
++    [...collectLimitAccounts(presentations), ...collectHttpQuotaAccounts(presentations)],
++    now,
++  );
++}
++
+ export function resolveThreadHttpQuotas(
+   providerInstanceId: ProviderInstanceId | null,
+   sources: UsageLimitSourceSnapshots,
+diff --git a/apps/web/src/components/chat/ThreadDetailsUsage.tsx b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
+index 3eac602e..17584a24 100644
+--- a/apps/web/src/components/chat/ThreadDetailsUsage.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
+@@ -6,13 +6,16 @@ import type {
+   UsageLimitSourceSnapshots,
+ } from "@t3tools/contracts";
+ import {
++  displayLimitWindows,
+   type LimitPace,
++  type LimitPool,
+   type LimitPoolWindow,
+   paceOf,
+   paceRemainingPercent,
+   remainingPercent,
+ } from "@t3tools/shared/usageLimits";
+ import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
++import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
+ import { Link } from "@tanstack/react-router";
+ import { msg, useGT, useLocale, useMessages } from "gt-react";
+ import type { ReactNode } from "react";
+@@ -24,13 +27,15 @@ import { formatContextWindowTokens } from "../../lib/contextWindow";
+ import { cn } from "../../lib/utils";
+ import { formatUpcomingTimestamp } from "../../timestampFormat";
+ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
++import { providerClients } from "../settings/providerDriverMeta";
++import { PROVIDER_PRESENTATION } from "../usage/usageProviders";
++import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+ import { formatContextWindowCompactionMessage } from "./compaction.logic";
+ import { ThreadDetailsSection } from "./ThreadDetailsSection";
+ import {
+   nextPoolReset,
+   poolSources,
+-  resolveThreadDetailsLimits,
+-  resolveThreadHttpQuotas,
++  resolveThreadDetailsPools,
+ } from "./ThreadDetailsUsage.logic";
+ 
+ const PACE_LABEL: Record<LimitPace, string> = {
+@@ -55,19 +60,19 @@ function limitTone(left: number): UsageTone {
+   return null;
+ }
+ 
+-/** The selected provider's limit windows. Each row reads as room left and opens the usage page. */
++/**
++ * Every subscription's limit windows at once, grouped per provider or HTTP quota account like the
++ * usage page, each as a small copy of its bars. Each row reads as room left and opens the usage page.
++ */
+ export function ThreadDetailsUsage({
+-  providerInstanceId,
+-  model,
+   providers,
+   sources,
+ }: Omit<ThreadDetailsUsageInput, "contextWindow">) {
+   const gt = useGT();
+   const nowMinute = useNowMinute();
+   const now = Date.parse(`${nowMinute}:00Z`);
+-  const resolved = resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now);
+-  const quotas = resolveThreadHttpQuotas(providerInstanceId, sources);
+-  if (!resolved && quotas.length === 0) return null;
++  const pools = resolveThreadDetailsPools(providers, sources, now);
++  if (pools.length === 0) return null;
+ 
+   return (
+     <ThreadDetailsSection
+@@ -76,20 +81,103 @@ export function ThreadDetailsUsage({
+       showHeading={false}
+     >
+       <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
+-        {resolved?.kind === "pool"
+-          ? resolved.windows.map((window) => <PoolRow key={window.id} window={window} now={now} />)
+-          : resolved &&
+-            (quotas.length === 0 || limitsNotice(resolved.limits) === null) && (
+-              <InstanceRows limits={resolved.limits} now={now} />
+-            )}
+-        {quotas.map(({ key, accountLabel, window }) => (
+-          <LimitRow key={key} window={window} now={now} accountLabel={accountLabel} />
++        {pools.map((pool) => (
++          <PoolGroup key={pool.driver} pool={pool} now={now} />
+         ))}
+       </div>
+     </ThreadDetailsSection>
+   );
+ }
+ 
++function poolColor(pool: LimitPool): string {
++  return (
++    normalizeProviderAccentColor(pool.accounts[0]?.accentColor) ??
++    Object.values(PROVIDER_PRESENTATION).find((entry) => entry.driverKind === pool.driver)?.color ??
++    "var(--foreground)"
++  );
++}
++
++/** One provider or quota account: its name, then a bar per window. */
++function PoolGroup({ pool, now }: { readonly pool: LimitPool; readonly now: number }) {
++  const quota = pool.accounts[0]?.quota;
++  const label = quota?.label ?? providerClients.get(pool.driver)?.label ?? String(pool.driver);
++  const color = poolColor(pool);
++  return (
++    <>
++      <div className="col-span-3 flex h-6 min-w-0 items-center gap-1.5 px-2.5 font-medium text-foreground/80 not-first:mt-1">
++        <ProviderInstanceIcon
++          driverKind={quota?.iconDriver ?? pool.driver}
++          displayName={label}
++          className="size-3.5"
++          iconClassName="size-3.5"
++        />
++        <span className="truncate">{label}</span>
++      </div>
++      {displayLimitWindows(pool).map((window) => (
++        <PoolRow key={`${window.kind}:${window.id}`} window={window} color={color} now={now} />
++      ))}
++    </>
++  );
++}
++
++/** A small copy of the usage page's bar: tinted fill, striped refill, pace tick and reset pill. */
++function MiniBar({
++  window,
++  color,
++  now,
++}: {
++  readonly window: LimitPoolWindow;
++  readonly color: string;
++  readonly now: number;
++}) {
++  const m = useMessages();
++  const left = window.remainingPercent;
++  const single = window.members.length === 1 ? window.members[0] : undefined;
++  // A window pooled across accounts has no single clock to pace against.
++  const timeLeft = single ? paceRemainingPercent(single.window, now) : null;
++  const next = nextPoolReset(window, now);
++  const refill = next
++    ? Math.min(100 - left, single ? single.refillPercent : next.restoresPercent)
++    : 0;
++  return (
++    <span className="@container relative h-4 min-w-0 overflow-hidden rounded-[5px] bg-muted">
++      {left > 0 ? (
++        <span
++          aria-hidden
++          className="absolute inset-y-0 left-0 opacity-35"
++          style={{ width: `${left}%`, backgroundColor: color }}
++        />
++      ) : null}
++      {refill > 0 ? (
++        <span
++          aria-hidden
++          className="absolute inset-y-0 right-0 opacity-20"
++          style={{
++            width: `${refill}%`,
++            backgroundImage: `repeating-linear-gradient(135deg, transparent 0 1px, ${color} 1px 2px, transparent 2px 50%)`,
++            backgroundSize: "7px 7px",
++          }}
++        />
++      ) : null}
++      {timeLeft !== null ? (
++        <span
++          aria-hidden
++          className="absolute inset-y-0 w-0.5 -translate-x-1/2 bg-foreground"
++          style={{ left: `clamp(1px, ${timeLeft}%, calc(100% - 1px))` }}
++        />
++      ) : null}
++      {next ? (
++        <span
++          aria-hidden
++          className="absolute inset-y-0.5 right-0.5 hidden items-center rounded-[3px] bg-background/85 px-1 text-3xs leading-none whitespace-nowrap text-foreground tabular-nums @min-[8rem]:flex"
++        >
++          ↻ {formatDuration(next.at - now, m)}
++        </span>
++      ) : null}
++    </span>
++  );
++}
++
+ function InstanceRows({
+   limits,
+   now,
+@@ -232,12 +320,23 @@ function LimitRow({
+   );
+ }
+ 
+-function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly now: number }) {
++function PoolRow({
++  window,
++  color,
++  now,
++}: {
++  readonly window: LimitPoolWindow;
++  readonly color: string;
++  readonly now: number;
++}) {
+   const gt = useGT();
+   const m = useMessages();
+   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+   const left = window.remainingPercent;
+   const accounts = window.members.length;
++  // Only a single account's window has one clock to measure the pace gap against.
++  const timeLeft = accounts === 1 ? paceRemainingPercent(window.members[0]!.window, now) : null;
++  const paceGap = timeLeft === null ? null : Math.abs(left - timeLeft);
+   const from = poolSources(window);
+   const sourceLabels = [...from.hubs, ...(from.signedIn ? [gt("Signed-in accounts")] : [])];
+   const next = nextPoolReset(window, now);
+@@ -253,6 +352,7 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
+     <UsageRow
+       label={window.label}
+       fill={left}
++      bar={<MiniBar window={window} color={color} now={now} />}
+       tone={limitTone(left)}
+       value={`${left}%`}
+       ariaValue={gt("{left}% left", { left })}
+@@ -269,7 +369,16 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
+               : gt("{label}: {left}% left", { label: window.label, left })}
+           </span>
+           {window.pace ? (
+-            <span className="text-muted-foreground">{m(PACE_LABEL[window.pace])}</span>
++            <span className="text-muted-foreground">
++              {paceGap === null || window.pace === "on"
++                ? m(PACE_LABEL[window.pace])
++                : window.pace === "ahead"
++                  ? gt("Ahead of pace by {gap}%", { gap: paceGap })
++                  : gt("Under pace by {gap}%", { gap: paceGap })}
++              {timeLeft !== null
++                ? ` · ${gt("{timeLeft}% of the window left", { timeLeft })}`
++                : null}
++            </span>
+           ) : null}
+           {next && reset ? (
+             <span className="text-muted-foreground">
+@@ -296,6 +405,7 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
+ function UsageRow({
+   label,
+   fill,
++  bar,
+   tone,
+   tick = null,
+   value,
+@@ -307,6 +417,8 @@ function UsageRow({
+   readonly label: string;
+   /** Bar fill from 0 to 100. Null hides the bar. */
+   readonly fill: number | null;
++  /** Drawn instead of the hairline bar. */
++  readonly bar?: ReactNode;
+   readonly tone: UsageTone;
+   /** A marker on the bar, from 0 to 100. */
+   readonly tick?: number | null;
+@@ -336,7 +448,8 @@ function UsageRow({
+         <span className="max-w-28 truncate text-muted-foreground group-hover:text-foreground">
+           {label}
+         </span>
+-        {fill !== null ? (
++        {bar ??
++          (fill !== null ? (
+           <span className="relative h-[3px] rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20">
+             {fill > 0 ? (
+               <span
+@@ -361,7 +474,7 @@ function UsageRow({
+               />
+             ) : null}
+           </span>
+-        ) : null}
++          ) : null)}
+         <span
+           className={cn(
+             // Text-only rows span the bar column so they never widen the shared value column.
+diff --git a/apps/web/src/components/usage/UsageLimitsPooled.tsx b/apps/web/src/components/usage/UsageLimitsPooled.tsx
+index 144bab9a..bc7a0b8d 100644
+--- a/apps/web/src/components/usage/UsageLimitsPooled.tsx
++++ b/apps/web/src/components/usage/UsageLimitsPooled.tsx
+@@ -1,6 +1,6 @@
+ import {
+   CHATGPT_USAGE_URL,
+-  collectHttpQuotaSources,
++  collectHttpQuotaAccounts,
+   collectLimitAccounts,
+   collectLimitPools,
+   displayLimitWindows,
+@@ -646,14 +646,15 @@ function PoolWindowCard({
+ 
+ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: number }) {
+   const color = barColor(pool.driver);
+-  const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
++  const quota = pool.accounts[0]?.quota;
++  const label = quota?.label ?? providerClients.get(pool.driver)?.label ?? String(pool.driver);
+   const windows = displayLimitWindows(pool);
+   const m = useMessages();
+   return (
+     <section className="flex flex-col gap-3">
+       <h2 className="flex items-center gap-2 text-sm font-medium text-foreground">
+         <ProviderInstanceIcon
+-          driverKind={pool.driver}
++          driverKind={quota?.iconDriver ?? pool.driver}
+           displayName={label}
+           indicatorBackground="var(--background)"
+           className="size-5"
+@@ -690,16 +691,16 @@ export function UsageLimitsPooled({
+   const m = useMessages();
+   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
+   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
+-  const pools = collectLimitPools(collectLimitAccounts(presentations), now);
+-  const quotaSources = collectHttpQuotaSources(presentations);
++  // HTTP quota accounts pool like providers, so they get the same big bars, not a text list.
++  const pools = collectLimitPools(
++    [...collectLimitAccounts(presentations), ...collectHttpQuotaAccounts(presentations)],
++    now,
++  );
+   const notices = collectLimitNotices(presentations, m);
+   const externalLinks = collectExternalUsageLinks(presentations, m);
+   return (
+     <div className="flex flex-col gap-8">
+-      {pools.length === 0 &&
+-      notices.length === 0 &&
+-      externalLinks.length === 0 &&
+-      quotaSources.length === 0 ? (
++      {pools.length === 0 && notices.length === 0 && externalLinks.length === 0 ? (
+         <p className="text-sm text-muted-foreground">
+           <T>No provider on the selected environments reports subscription limits.</T>
+         </p>
+@@ -724,31 +725,6 @@ export function UsageLimitsPooled({
+           ) : null
+         }
+       </Popover>
+-      {quotaSources.map((source) => (
+-        <section key={source.key} className="space-y-3 rounded-xl border p-4">
+-          <h2 className="text-sm font-medium">{source.label}</h2>
+-          {source.quotaAccounts?.map((account) => (
+-            <div key={account.id} className="space-y-1">
+-              <h3 className="text-sm font-medium">{account.label}</h3>
+-              {account.windows.map((window) => {
+-                const reset = formatResetsIn(window, now, m);
+-                return (
+-                  <div
+-                    key={window.id}
+-                    className="flex justify-between gap-3 text-sm text-muted-foreground"
+-                  >
+-                    <span>{window.label}</span>
+-                    <span>
+-                      {gt("{remaining}% left", { remaining: remainingPercent(window) })}
+-                      {reset ? ` · ${reset}` : ""}
+-                    </span>
+-                  </div>
+-                );
+-              })}
+-            </div>
+-          ))}
+-        </section>
+-      ))}
+       {externalLinks.map((link) => (
+         <section
+           key={link.url}
+diff --git a/packages/contracts/src/providerUsageLimits.ts b/packages/contracts/src/providerUsageLimits.ts
+index 342aa266..69bc2a8c 100644
+--- a/packages/contracts/src/providerUsageLimits.ts
++++ b/packages/contracts/src/providerUsageLimits.ts
+@@ -81,6 +81,11 @@ export const UsageLimitSourceAccount = Schema.Struct({
+   /** The models the hub routes to this account. */
+   models: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+   usageLimits: ServerProviderUsageLimits,
++  // Local patch: set on accounts built from an HTTP quota account (see its
++  // `driver`). Clients without the patch ignore these and draw a plain pool.
++  label: Schema.optional(TrimmedNonEmptyString),
++  accentColor: Schema.optional(TrimmedNonEmptyString),
++  iconDriver: Schema.optional(ProviderDriverKind),
+ });
+ export type UsageLimitSourceAccount = typeof UsageLimitSourceAccount.Type;
+ 
+@@ -88,6 +93,16 @@ export const HttpQuotaAccount = Schema.Struct({
+   id: TrimmedNonEmptyString,
+   label: TrimmedNonEmptyString,
+   providerInstanceId: Schema.optional(ProviderInstanceId),
++  /** `#rrggbb` color for the account's bars. */
++  accentColor: Schema.optional(TrimmedNonEmptyString),
++  /** A provider driver whose logo stands for the account, such as `openrouter`. */
++  iconDriver: Schema.optional(ProviderDriverKind),
++  /**
++   * Local patch: the server reports the account as a hub account of this
++   * driver instead of a quota account, so clients that only draw hub and
++   * provider pools (the mobile app) show it as bars under that driver.
++   */
++  driver: Schema.optional(ProviderDriverKind),
+   windows: Schema.Array(
+     Schema.Struct({
+       id: ServerProviderUsageWindow.fields.id,
+@@ -95,6 +110,8 @@ export const HttpQuotaAccount = Schema.Struct({
+       label: ServerProviderUsageWindow.fields.label,
+       usedPercent: ServerProviderUsageWindow.fields.usedPercent,
+       resetsAt: ServerProviderUsageWindow.fields.resetsAt,
++      /** The window length, which places the pace tick. */
++      windowDurationMins: ServerProviderUsageWindow.fields.windowDurationMins,
+     }),
+   ),
+ });
+diff --git a/packages/shared/src/usageLimits.ts b/packages/shared/src/usageLimits.ts
+index f890298d..6b3e4ad0 100644
+--- a/packages/shared/src/usageLimits.ts
++++ b/packages/shared/src/usageLimits.ts
+@@ -306,6 +306,65 @@ export interface LimitAccount {
+     readonly input: ProviderConsumeResetCreditInput;
+   } | null;
+   readonly limits: ServerProviderUsageLimits;
++  /** Set on an HTTP quota source account, which has no provider driver of its own. */
++  readonly quota?: {
++    readonly label: string;
++    readonly iconDriver: ServerProvider["driver"] | undefined;
++  };
++}
++
++/**
++ * HTTP quota source accounts as limit accounts. Each gets a driver of its own, so
++ * collectLimitPools gives it its own pool and it draws the same bars as a provider.
++ */
++export function collectHttpQuotaAccounts(presentations: LimitPresentations): LimitAccount[] {
++  const labelEnvironment = presentations.size > 1;
++  return [...presentations].flatMap(([environmentId, presentation]) =>
++    (presentation.serverConfig?.usageLimitSources ?? []).flatMap((source) =>
++      source.kind !== "http"
++        ? []
++        : [
++            ...(source.quotaAccounts ?? []),
++            // Hub accounts the patched server built from quota accounts; see collectLimitAccounts.
++            ...source.accounts.flatMap((hub) =>
++              hub.label
++                ? [
++                    {
++                      id: hub.id,
++                      label: hub.label,
++                      accentColor: hub.accentColor,
++                      iconDriver: hub.iconDriver,
++                      windows: hub.usageLimits.windows,
++                    },
++                  ]
++                : [],
++            ),
++          ].flatMap((account): LimitAccount[] => {
++            if (account.windows.length === 0) return [];
++            const key = `${environmentId}:${source.id}:quota:${account.id}`;
++            return [
++              {
++                key,
++                driver: `quota:${key}` as ServerProvider["driver"],
++                displayName: account.label,
++                email: undefined,
++                plan: undefined,
++                accentColor: account.accentColor,
++                environments: [],
++                sourceLabel: source.label,
++                redeem: null,
++                limits: { checkedAt: source.checkedAt, windows: account.windows },
++                quota: {
++                  label: labelEnvironment
++                    ? `${presentation.entry.target.label} · ${account.label}`
++                    : account.label,
++                  iconDriver: account.iconDriver,
++                },
++              },
++            ];
++          }),
++    ),
++  );
+ }
+ 
+ export function collectHttpQuotaSources(presentations: Parameters<typeof collectLimitAccounts>[0]) {
+@@ -422,6 +481,9 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
+   const labelEnvironment = presentations.size > 1;
+   for (const [environmentId, presentation] of presentations) {
+     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
++      // Local patch: HTTP sources only carry hub accounts built from quota accounts, which
++      // collectHttpQuotaAccounts turns into their own pools (color, logo, label).
++      if (source.kind === "http") continue;
+       const sourceLabel = labelEnvironment
+         ? `${presentation.entry.target.label} · ${source.label}`
+         : source.label;

@@ -1,0 +1,238 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "oven": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "oven",
+      "options": {
+        "baseURL": "http://oven.infra.tailnet:4000/v1"
+      },
+      "models": {
+        "claude-opus-4-8": {
+          "name": "Claude Opus 4.8"
+        },
+        "nova": {
+          "name": "Nova"
+        },
+        "nova:instant": {
+          "name": "Nova Instant"
+        },
+        "safety-classifier": {
+          "name": "Safety Classifier"
+        }
+      }
+    },
+    "jimmy": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "jimmy",
+      "options": {
+        "baseURL": "http://127.0.0.1:8799/v1"
+      },
+      "models": {
+        "llama3.1-8B": {
+          "name": "ChatJimmy (HC1 llama3.1-8B)"
+        }
+      }
+    },
+    "llama": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "llama.cpp (local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8012/v1"
+      },
+      "models": {
+        "ornith-35b": {
+          "name": "Ornith 1.0 35B-A3B (local)",
+          "reasoning": true,
+          "tool_call": true,
+          "limit": {
+            "context": 131072,
+            "output": 32768
+          }
+        },
+        "qwen3.6-35b": {
+          "name": "Qwen3.6 35B-A3B MTP (local)",
+          "reasoning": true,
+          "tool_call": true,
+          "limit": {
+            "context": 131072,
+            "output": 32768
+          }
+        },
+        "qwen4-35b": {
+          "name": "Qwen4 35B-A3B MTP (local)",
+          "reasoning": true,
+          "tool_call": true,
+          "limit": {
+            "context": 131072,
+            "output": 32768
+          }
+        },
+        "zaya1.5-8b": {
+          "name": "ZAYA1.5 8B-A1.3B (local)",
+          "reasoning": true,
+          "tool_call": true,
+          "limit": {
+            "context": 65536,
+            "output": 32768
+          }
+        }
+      }
+    },
+    "strata": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Strata (local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8013/v1",
+        "timeout": 900000
+      },
+      "models": {
+        "qwen38-fn": {
+          "name": "Qwen3.8 Flash-Next 125B Q2_0 (local, strata)",
+          "reasoning": true,
+          "tool_call": true,
+          "limit": {
+            "context": 131072,
+            "output": 32768
+          }
+        }
+      }
+    }
+  },
+  "mcp": {
+    "servers": {
+      "nixos": {
+        "type": "local",
+        "command": [
+          "uvx",
+          "mcp-nixos"
+        ]
+      },
+      "playwright": {
+        "type": "local",
+        "command": [
+          "nix",
+          "run",
+          "nixpkgs#playwright-mcp"
+        ]
+      },
+      "mermaid": {
+        "type": "local",
+        "command": [
+          "nix",
+          "shell",
+          "nixpkgs#nodejs",
+          "-c",
+          "npx",
+          "-y",
+          "@peng-shawn/mermaid-mcp-server"
+        ],
+        "environment": {
+          "PUPPETEER_EXECUTABLE_PATH": "/run/current-system/sw/bin/chromium",
+          "PUPPETEER_SKIP_CHROMIUM_DOWNLOAD": "true"
+        }
+      },
+      "claudecodebrowser": {
+        "type": "local",
+        "command": [
+          "python3",
+          "/home/sph/.claudecodebrowser/mcp-server/stdio_wrapper.py"
+        ]
+      },
+      "ghidra": {
+        "type": "local",
+        "command": [
+          "/home/sph/.local/bin/bridge-mcp-ghidra"
+        ]
+      },
+      "pyrokinesis": {
+        "type": "remote",
+        "url": "https://pyro.dron.party/mcp",
+        "headers": {
+          "Authorization": "Bearer {file:~/.config/fleet/pyro-token}",
+          "X-Pyro-Handle": "sph"
+        },
+        "oauth": false
+      },
+      "youtrack": {
+        "type": "remote",
+        "url": "https://youtrack.dron.party/mcp",
+        "headers": {
+          "Authorization": "Bearer {file:~/.config/youtrack/token}"
+        },
+        "oauth": false
+      }
+    }
+  },
+  "lsp": {
+    "nixd": {
+      "command": [
+        "nix",
+        "shell",
+        "nixpkgs#nixd",
+        "-c",
+        "nixd"
+      ]
+    },
+    "pyright": {
+      "command": [
+        "nix",
+        "shell",
+        "nixpkgs#pyright",
+        "-c",
+        "pyright-langserver",
+        "--stdio"
+      ]
+    },
+    "lua-ls": {
+      "command": [
+        "nix",
+        "shell",
+        "nixpkgs#lua-language-server",
+        "-c",
+        "lua-language-server"
+      ]
+    },
+    "marksman": {
+      "command": [
+        "marksman",
+        "server"
+      ]
+    }
+  },
+  "plugins": [
+    {
+      "package": "/home/sph/projects/opencode-claude-memory",
+      "options": {}
+    },
+    {
+      "package": "/home/sph/projects/opencode-zai-quota",
+      "options": {}
+    },
+    {
+      "package": "/home/sph/projects/opencode-taskmon",
+      "options": {}
+    },
+    {
+      "package": "/home/sph/projects/opencode-plugin-peers",
+      "options": {
+        "inboundPolicy": "auto"
+      }
+    },
+    {
+      "package": "/home/sph/projects/opencode-tardigrade",
+      "options": {}
+    }
+  ],
+  "agent": {
+    "opencode-memory-extract": {
+      "model": "zai-coding-plan/glm-5.3-flash"
+    },
+    "opencode-memory-dream": {
+      "model": "zai-coding-plan/glm-5.3-flash"
+    }
+  },
+  "experimental": {
+    "full_codemode": true
+  }
+}
