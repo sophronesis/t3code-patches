@@ -121,11 +121,11 @@ Each is its own repo, cloned to `~/projects/<name>` (or edit the paths):
 
 | plugin | repo |
 |--------|------|
-| opencode-claude-memory | [sophronesis/opencode-claude-memory](https://github.com/sophronesis/opencode-claude-memory) (also mirrored in opencode-desktop-patches/plugins/) |
+| opencode-claude-memory | opencode-claude-memory (~/projects, not on github) (also mirrored in opencode-desktop-patches/plugins/) |
 | opencode-zai-quota | local (mirrored in opencode-desktop-patches/plugins/opencode-zai-quota) |
 | opencode-taskmon | local (mirrored in opencode-desktop-patches/plugins/opencode-taskmon) |
-| opencode-plugin-peers | sophronesis/opencode-plugin-peers (branch v2-port) |
-| opencode-tardigrade | sophronesis/opencode-tardigrade (raw session-log memory) |
+| opencode-plugin-peers | opencode-plugin-peers - ~/projects, branch v2-port (not on github) |
+| opencode-tardigrade | opencode-tardigrade - ~/projects, [github](https://github.com/sophronesis/opencode-tardigrade) (raw session-log memory) |
 
 ## 5. dependencies outside this repo
 
