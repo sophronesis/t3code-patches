@@ -5,7 +5,7 @@
       "npm": "@ai-sdk/openai-compatible",
       "name": "oven",
       "options": {
-        "baseURL": "http://oven.infra.tailnet:4000/v1"
+        "baseURL": "http://oven.infra.example:4000/v1"
       },
       "models": {
         "claude-opus-4-8": {
@@ -147,7 +147,7 @@
       },
       "pyrokinesis": {
         "type": "remote",
-        "url": "https://pyro.dron.party/mcp",
+        "url": "https://pyro.example.com/mcp",
         "headers": {
           "Authorization": "Bearer {file:~/.config/fleet/pyro-token}",
           "X-Pyro-Handle": "sph"
@@ -156,7 +156,7 @@
       },
       "youtrack": {
         "type": "remote",
-        "url": "https://youtrack.dron.party/mcp",
+        "url": "https://youtrack.example.com/mcp",
         "headers": {
           "Authorization": "Bearer {file:~/.config/youtrack/token}"
         },

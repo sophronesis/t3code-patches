@@ -100,7 +100,7 @@ Copy from [`opencode/`](opencode/). This is the standard opencode global
 config that the embedded providers (and any standalone `opencode` TUI)
 consume:
 
-- `opencode.json` - custom openai-compatible providers (oven via tailnet
+- `opencode.json` - custom openai-compatible providers (oven via internal
   litellm, jimmy chat proxy, llama.cpp local :8012, strata :8013), MCP
   servers (nixos, playwright, mermaid, claudecodebrowser, ghidra, pyrokinesis,
   youtrack - token via `{file:...}` indirection, never inline), LSP servers

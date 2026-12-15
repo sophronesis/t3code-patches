@@ -11,7 +11,7 @@ The desktop app renders markdown `![alt](url)` images inside assistant message t
 
 A systemd user service on hplab (`chat-images.service`, `Restart=on-failure`, linger enabled) runs a small upload+serve host:
 
-- **bind:** hplab tailscale IP only, `http://100.93.249.21:8791` - reachable from fw16 and other tailnet devices, invisible outside the tailnet
+- **bind:** hplab tailscale IP only, `http://<hplab-tailscale-ip>:8791` - reachable from fw16 and other tailnet devices, invisible outside the tailnet
 - **root:** `~/data/chat_images` on hplab
 - **GET** any file: open within the tailnet (no auth)
 - **PUT/POST/DELETE**: require `Authorization: Bearer <token>`; the token lives on fw16 at `~/.config/chat-images/upload_token` (mirror: hplab `~/data/.chat_images_token`)
@@ -24,18 +24,18 @@ A systemd user service on hplab (`chat-images.service`, `Restart=on-failure`, li
    TOKEN=$(cat ~/.config/chat-images/upload_token)
    NAME="$(date +%Y-%m-%d)_descriptive_name.jpg"
    curl -sS -X PUT -H "Authorization: Bearer $TOKEN" --data-binary @/path/to/image.jpg \
-     "http://100.93.249.21:8791/$NAME"
+     "http://<hplab-tailscale-ip>:8791/$NAME"
    ```
    Success returns `stored <name> (<n> bytes)`. Batch several files in one loop.
 
 2. Verify the public URL returns 200 before posting markdown:
    ```bash
-   curl -s -o /dev/null -w "%{http_code}" "http://100.93.249.21:8791/$NAME"
+   curl -s -o /dev/null -w "%{http_code}" "http://<hplab-tailscale-ip>:8791/$NAME"
    ```
 
 3. Embed in your reply text:
    ```markdown
-   ![alt text](http://100.93.249.21:8791/$NAME)
+   ![alt text](http://<hplab-tailscale-ip>:8791/$NAME)
    ```
    Multiple images in one reply are fine (10+ verified). Resize images to ~700-1000 px wide before upload; big payloads waste the user's screen and bandwidth.
 
@@ -56,6 +56,6 @@ A systemd user service on hplab (`chat-images.service`, `Restart=on-failure`, li
 - Files persist on hplab disk (`~/data/chat_images`). Delete stale ones when a thread is done:
   ```bash
   TOKEN=$(cat ~/.config/chat-images/upload_token)
-  curl -X DELETE -H "Authorization: Bearer $TOKEN" "http://100.93.249.21:8791/old_name.jpg"
+  curl -X DELETE -H "Authorization: Bearer $TOKEN" "http://<hplab-tailscale-ip>:8791/old_name.jpg"
   ```
 - If hplab is unreachable entirely, fall back to the ephemeral localhost flow: `setsid nohup python3 -m http.server 8791 --bind 127.0.0.1 >/dev/null 2>&1 < /dev/null & disown` rooted at the images dir (plain `nohup ... &` dies with the tool shell - always setsid), and use `http://127.0.0.1:8791/...` URLs.
