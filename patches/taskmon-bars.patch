@@ -7,18 +7,21 @@ t3code-unfolded: taskmon job progress bars in the thread details card.
   fallback), the ETA, and `stale` for a running job silent for 60s. finished
   and stale jobs drop out 5 min after their last update; older files are
   skipped by mtime without being read. `fail` and `failed` both mean failed.
-- the thread details card gets a "Tasks" item, the last section (below the
-  context window; on by default, toggled from the card's right-click menu
-  like the others): one bar per job, green while running, amber when stale,
-  red when failed, a pulsing striped band when the job has no total. a second line gives progress · rate · ETA/state · detail
-  (hidden when the card is short on room), the tooltip the full numbers.
-  polled every 2.5s while the card shows it.
+- the thread details card gets a "Tasks" item, a block of its own that is
+  last by default (below the context window and machine load; on by default,
+  toggled from the card's right-click menu and dragged like the others). its
+  id is `taskmon` and its component ThreadDetailsTaskmon.tsx: upstream 0.1.16
+  took `tasks` / ThreadDetailsTasks.tsx for the agent's task list. one bar
+  per job, green while running, amber when stale, red when failed, a pulsing
+  striped band when the job has no total. a second line gives progress ·
+  rate · ETA/state · detail (hidden when the card is short on room), the
+  tooltip the full numbers. polled every 2.5s while the card shows it.
 
 diff --git a/apps/server/src/auth/RpcAuthorization.ts b/apps/server/src/auth/RpcAuthorization.ts
-index 3c05f45c..300213a7 100644
+index 12f44c07..5b2c9a0b 100644
 --- a/apps/server/src/auth/RpcAuthorization.ts
 +++ b/apps/server/src/auth/RpcAuthorization.ts
-@@ -124,6 +124,8 @@ export const RPC_REQUIRED_SCOPES = {
+@@ -137,6 +137,8 @@ export const RPC_REQUIRED_SCOPES = {
    // Thread load balancing reads host load, so it needs thread scope rather than diagnostics scope.
    [WS_METHODS.serverGetHostResources]: AuthOrchestrationReadScope,
    [WS_METHODS.serverGetProcessResourceHistory]: AuthDiagnosticsReadScope,
@@ -28,10 +31,10 @@ index 3c05f45c..300213a7 100644
    [WS_METHODS.serverRetryResourceTelemetry]: AuthDiagnosticsReadScope,
    [WS_METHODS.serverGetUsageSummary]: AuthDiagnosticsReadScope,
 diff --git a/apps/server/src/observability/RpcInstrumentation.ts b/apps/server/src/observability/RpcInstrumentation.ts
-index 33e53f64..a269b87e 100644
+index 8158f5e9..ff03866d 100644
 --- a/apps/server/src/observability/RpcInstrumentation.ts
 +++ b/apps/server/src/observability/RpcInstrumentation.ts
-@@ -97,6 +97,7 @@ const RPC_AGGREGATES = {
+@@ -108,6 +108,7 @@ const RPC_AGGREGATES = {
    [WS_METHODS.serverGetProcessDiagnostics]: "server",
    [WS_METHODS.serverGetHostResources]: "server",
    [WS_METHODS.serverGetProcessResourceHistory]: "server",
@@ -39,7 +42,7 @@ index 33e53f64..a269b87e 100644
    [WS_METHODS.serverGetResourceTelemetryHistory]: "server",
    [WS_METHODS.serverRetryResourceTelemetry]: "server",
    [WS_METHODS.serverCheckOtlpEndpoint]: "server",
-@@ -284,6 +285,7 @@ const RPC_METHODS_WITH_TRACING_DISABLED: ReadonlySet<string> = new Set([
+@@ -297,6 +298,7 @@ const RPC_METHODS_WITH_TRACING_DISABLED: ReadonlySet<string> = new Set([
    WS_METHODS.serverGetTraceDiagnostics,
    WS_METHODS.serverGetProcessDiagnostics,
    WS_METHODS.serverGetProcessResourceHistory,
@@ -213,18 +216,18 @@ index 00000000..9a94ec7a
 +/** Never fails: an unreadable folder or file reads as no jobs. */
 +export const listTaskmonTasks: Effect.Effect<TaskmonListResult> = Effect.promise(readTasks);
 diff --git a/apps/server/src/ws.ts b/apps/server/src/ws.ts
-index 645942fb..d1286a3e 100644
+index 75f56d00..c1e7f5ff 100644
 --- a/apps/server/src/ws.ts
 +++ b/apps/server/src/ws.ts
-@@ -11,6 +11,7 @@ import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
- import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
+@@ -23,6 +23,7 @@ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
  import * as PeerLinks from "./peer/PeerLinks.ts";
  import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
+ import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 +import { listTaskmonTasks } from "./taskmon.ts";
  
  import * as DateTime from "effect/DateTime";
  import * as Duration from "effect/Duration";
-@@ -2884,6 +2885,7 @@ export const layerWsRpc = (
+@@ -3731,6 +3732,7 @@ export const layerWsRpc = (
          [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
          [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
            processResourceMonitor.readHistory(input),
@@ -233,36 +236,35 @@ index 645942fb..d1286a3e 100644
            resourceTelemetry.readHistory(input),
          [WS_METHODS.serverGetUsageSummary]: (input) => usage.readSummary(input),
 diff --git a/apps/web/src/components/chat/ThreadDetailsPanel.tsx b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
-index 32de4347..1e6c8d1c 100644
+index 321a0fc2..545f22f4 100644
 --- a/apps/web/src/components/chat/ThreadDetailsPanel.tsx
 +++ b/apps/web/src/components/chat/ThreadDetailsPanel.tsx
-@@ -34,6 +34,7 @@ import {
-   type ThreadDetailsUsageInput,
- } from "./ThreadDetailsUsage";
- import { ThreadDetailsItemsMenuItems } from "./ThreadDetailsItemsMenu";
-+import { ThreadDetailsTasks } from "./ThreadDetailsTasks";
- import { resolveThreadDetailsVisibility, THREAD_DETAILS_ITEMS } from "./threadDetailsItems";
+@@ -40,6 +40,7 @@ import {
+   type ThreadDetailsBlockId,
+ } from "./threadDetailsItems";
+ import { ThreadDetailsBlocks } from "./ThreadDetailsBlocks";
++import { ThreadDetailsTaskmon } from "./ThreadDetailsTaskmon";
  import { useClientSettings } from "../../hooks/useSettings";
  import { useProject, useServerConfigs } from "../../state/entities";
-@@ -333,6 +334,13 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
-                 <ThreadDetailsContext usage={props.usage.contextWindow} />
-               ) : null}
- 
-+              {visible.tasks ? (
-+                <ThreadDetailsTasks
-+                  environmentId={props.environmentId}
-+                  compact={density !== "full"}
-+                />
-+              ) : null}
-+
-               {/* Shown only when no section above has content, so an emptied card can be refilled. */}
-               <div className="p-2 group-has-[>section>:last-child:not(:empty)]/details-items:hidden">
-                 <ThreadDetailsControl
-diff --git a/apps/web/src/components/chat/ThreadDetailsTasks.tsx b/apps/web/src/components/chat/ThreadDetailsTasks.tsx
+ import { filesystemEnvironment } from "../../state/filesystem";
+@@ -325,6 +326,12 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+           machineLoad: visible.machineLoad ? (
+             <ThreadDetailsMachineLoad environmentId={props.environmentId} />
+           ) : null,
++          taskmon: visible.taskmon ? (
++            <ThreadDetailsTaskmon
++              environmentId={props.environmentId}
++              compact={density !== "full"}
++            />
++          ) : null,
+         };
+         return (
+           <>
+diff --git a/apps/web/src/components/chat/ThreadDetailsTaskmon.tsx b/apps/web/src/components/chat/ThreadDetailsTaskmon.tsx
 new file mode 100644
-index 00000000..49b6e805
+index 00000000..60fbb083
 --- /dev/null
-+++ b/apps/web/src/components/chat/ThreadDetailsTasks.tsx
++++ b/apps/web/src/components/chat/ThreadDetailsTaskmon.tsx
 @@ -0,0 +1,278 @@
 +import type { EnvironmentId, TaskmonTask } from "@t3tools/contracts";
 +import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
@@ -374,7 +376,7 @@ index 00000000..49b6e805
 + * Long-running jobs from the host's taskmon status files (the opencode taskmon pill's source):
 + * one bar per job, green while running, amber when its updates stop, red when it failed.
 + */
-+export function ThreadDetailsTasks({
++export function ThreadDetailsTaskmon({
 +  environmentId,
 +  compact,
 +}: {
@@ -392,12 +394,12 @@ index 00000000..49b6e805
 +
 +  return (
 +    <ThreadDetailsSection
-+      headingId="thread-details-tasks-heading"
-+      title={gt("Tasks", { $context: "thread details section: long-running job progress" })}
++      headingId="thread-details-taskmon-heading"
++      title={gt({ context: "thread details section: long-running job progress" })`Tasks`}
 +      actions={
 +        running > 0 ? (
 +          <span className="text-2xs text-muted-foreground tabular-nums">
-+            {gt("{running} running", { running })}
++            {gt`${{ running }} running`}
 +          </span>
 +        ) : null
 +      }
@@ -418,8 +420,8 @@ index 00000000..49b6e805
 +              <ChevronDownIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
 +            )}
 +            {expanded
-+              ? gt("Show fewer")
-+              : gt("{count} more", { count: tasks.length - VISIBLE_TASKS })}
++              ? gt`Show fewer`
++              : gt`${{ count: tasks.length - VISIBLE_TASKS }} more`}
 +          </button>
 +        ) : null}
 +      </div>
@@ -433,9 +435,9 @@ index 00000000..49b6e805
 +  const percent = task.percent === null ? null : Math.floor(task.percent);
 +  const value =
 +    task.state === "failed"
-+      ? gt("failed", { $context: "taskmon job state" })
++      ? gt({ context: "taskmon job state" })`failed`
 +      : task.state === "done"
-+        ? gt("done", { $context: "taskmon job state" })
++        ? gt({ context: "taskmon job state" })`done`
 +        : percent !== null
 +          ? `${percent}%`
 +          : formatAmount(task.current, task.unit);
@@ -444,13 +446,13 @@ index 00000000..49b6e805
 +  const status =
 +    task.state === "running"
 +      ? task.etaMs !== null
-+        ? gt("{duration} left", { duration: formatSpan(task.etaMs) })
++        ? gt`${{ duration: formatSpan(task.etaMs) }} left`
 +        : null
 +      : task.state === "stale"
-+        ? gt("no updates for {duration}", { duration: formatSpan(quietMs) })
++        ? gt`no updates for ${{ duration: formatSpan(quietMs) }}`
 +        : task.state === "failed"
-+          ? gt("failed after {duration}", { duration: formatSpan(task.elapsedMs) })
-+          : gt("took {duration}", { duration: formatSpan(task.elapsedMs) });
++          ? gt`failed after ${{ duration: formatSpan(task.elapsedMs) }}`
++          : gt`took ${{ duration: formatSpan(task.elapsedMs) }}`;
 +  const summary = [
 +    formatProgress(task),
 +    task.state === "running" ? rate : null,
@@ -464,7 +466,7 @@ index 00000000..49b6e805
 +        render={
 +          <div
 +            tabIndex={0}
-+            aria-label={gt("{label}: {value}", { label: task.label, value })}
++            aria-label={gt`${{ label: task.label }}: ${{ value }}`}
 +            className="col-span-3 grid grid-cols-subgrid items-center rounded-lg px-2.5 py-1 outline-none cursor-default hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]"
 +          />
 +        }
@@ -503,7 +505,7 @@ index 00000000..49b6e805
 +          {status ? <span className="text-muted-foreground">{status}</span> : null}
 +          {task.state === "running" ? (
 +            <span className="text-muted-foreground">
-+              {gt("running for {duration}", { duration: formatSpan(task.elapsedMs) })}
++              {gt`running for ${{ duration: formatSpan(task.elapsedMs) }}`}
 +            </span>
 +          ) : null}
 +          {task.detail ? (
@@ -543,28 +545,41 @@ index 00000000..49b6e805
 +  );
 +}
 diff --git a/apps/web/src/components/chat/threadDetailsItems.ts b/apps/web/src/components/chat/threadDetailsItems.ts
-index 9f8f0544..36beb96b 100644
+index 70a0db7a..3babdf74 100644
 --- a/apps/web/src/components/chat/threadDetailsItems.ts
 +++ b/apps/web/src/components/chat/threadDetailsItems.ts
-@@ -27,6 +27,11 @@ export const THREAD_DETAILS_ITEMS = [
-   { id: "sideChats", label: msg("Side chats"), defaultVisible: true },
-   { id: "usage", label: msg("Usage limits"), defaultVisible: false },
-   { id: "context", label: msg("Context window"), defaultVisible: false },
+@@ -35,6 +35,12 @@ export const THREAD_DETAILS_ITEMS = [
+     label: msg({ context: "thread details item: CPU, memory and disk use" })`Machine load`,
+     defaultVisible: false,
+   },
 +  {
-+    id: "tasks",
-+    label: msg("Tasks", { $context: "thread details item: long-running job progress" }),
++    // Local patch: taskmon job bars. Not "tasks": upstream took that id for the agent's task list.
++    id: "taskmon",
++    label: msg({ context: "thread details item: long-running job progress" })`Tasks`,
 +    defaultVisible: true,
 +  },
  ] as const;
  
  export type ThreadDetailsItemId = (typeof THREAD_DETAILS_ITEMS)[number]["id"];
+@@ -105,6 +111,11 @@ export const THREAD_DETAILS_BLOCKS = [
+     group: null,
+     label: msg({ context: "thread details item: CPU, memory and disk use" })`Machine load`,
+   },
++  {
++    id: "taskmon",
++    group: null,
++    label: msg({ context: "thread details item: long-running job progress" })`Tasks`,
++  },
+ ] as const;
+ 
+ export type ThreadDetailsBlockId = (typeof THREAD_DETAILS_BLOCKS)[number]["id"];
 diff --git a/packages/client-runtime/src/state/server.ts b/packages/client-runtime/src/state/server.ts
-index 492a9e92..fcd8edb8 100644
+index 77d3507c..24bcc1a6 100644
 --- a/packages/client-runtime/src/state/server.ts
 +++ b/packages/client-runtime/src/state/server.ts
-@@ -1654,6 +1654,14 @@ export function createServerEnvironmentAtoms<R, E>(
-       refreshIntervalMs: 5_000,
-       idleTtlMs: 0,
+@@ -2180,6 +2180,14 @@ export function createServerEnvironmentAtoms<R, E>(
+         );
+       },
      }),
 +    /** Job progress from the host's taskmon status files, polled while a card shows it. */
 +    taskmonList: createEnvironmentRpcQueryAtomFamily(runtime, {
@@ -578,10 +593,10 @@ index 492a9e92..fcd8edb8 100644
        label: "environment-data:server:scheduled-task:webhook-deliveries",
        tag: WS_METHODS.scheduledTasksListWebhookDeliveries,
 diff --git a/packages/contracts/src/index.ts b/packages/contracts/src/index.ts
-index 58863aae..1fee8d3f 100644
+index 4f66988d..18c63376 100644
 --- a/packages/contracts/src/index.ts
 +++ b/packages/contracts/src/index.ts
-@@ -71,6 +71,7 @@ export * from "./milestones.ts";
+@@ -73,6 +73,7 @@ export * from "./milestones.ts";
  export * from "./workflow.ts";
  export * from "./worktreeMcp.ts";
  export * from "./resourceTelemetry.ts";
@@ -590,10 +605,10 @@ index 58863aae..1fee8d3f 100644
  export * from "./worktreeSetup.ts";
  export * from "./secretRequest.ts";
 diff --git a/packages/contracts/src/rpc.ts b/packages/contracts/src/rpc.ts
-index f99279b9..c348a529 100644
+index b8786c66..53278bdd 100644
 --- a/packages/contracts/src/rpc.ts
 +++ b/packages/contracts/src/rpc.ts
-@@ -489,6 +489,7 @@ import {
+@@ -515,6 +515,7 @@ import {
  } from "./sourceControl.ts";
  import { VcsError } from "./vcs.ts";
  import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
@@ -601,7 +616,7 @@ index f99279b9..c348a529 100644
  
  export const WS_METHODS = {
    projectsListEntries: "projects.listEntries",
-@@ -633,6 +634,7 @@ export const WS_METHODS = {
+@@ -671,6 +672,7 @@ export const WS_METHODS = {
    serverGetProcessDiagnostics: "server.getProcessDiagnostics",
    serverGetHostResources: "server.getHostResources",
    serverGetProcessResourceHistory: "server.getProcessResourceHistory",
@@ -609,7 +624,7 @@ index f99279b9..c348a529 100644
    serverGetResourceTelemetryHistory: "server.getResourceTelemetryHistory",
    serverRetryResourceTelemetry: "server.retryResourceTelemetry",
    serverCheckOtlpEndpoint: "server.checkOtlpEndpoint",
-@@ -1158,6 +1160,12 @@ const WsServerGetProcessResourceHistoryRpc = Rpc.make(WS_METHODS.serverGetProces
+@@ -1278,6 +1280,12 @@ const WsServerGetProcessResourceHistoryRpc = Rpc.make(WS_METHODS.serverGetProces
    error: EnvironmentAuthorizationError,
  });
  
@@ -622,7 +637,7 @@ index f99279b9..c348a529 100644
  const WsServerGetResourceTelemetryHistoryRpc = Rpc.make(
    WS_METHODS.serverGetResourceTelemetryHistory,
    {
-@@ -2571,6 +2579,7 @@ export const WsRpcGroup = RpcGroup.make(
+@@ -2776,6 +2784,7 @@ export const WsRpcGroup = RpcGroup.make(
    WsServerGetProcessDiagnosticsRpc,
    WsServerGetHostResourcesRpc,
    WsServerGetProcessResourceHistoryRpc,

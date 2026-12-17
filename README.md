@@ -3,8 +3,8 @@
 Source patches against the [T3 Code](https://github.com/numtide/llm-agents.nix)
 (t3code) daily builds, plus everything needed to replicate the full desktop
 setup on a fresh machine - see [INSTALL.md](INSTALL.md) for the complete
-install guide. Base: llm-agents `t3code` as of **2026-12-01** (patches rebase
-on every bump). Apply from the monorepo root:
+install guide. Base: t3code **0.1.16** (llm-agents `t3code` as of
+**2026-12-17**; patches rebase on every bump). Apply from the monorepo root:
 
 ```sh
 git apply --check patches/unfold-runs.patch   # verify first
@@ -44,13 +44,18 @@ Subscription limits as bars everywhere:
   (logo), and their windows keep `windowDurationMins` (pace tick)
 - drops the ClaudeDriver capabilities-probe TTL 5min -> 30s so claude bars
   follow the 60s provider health refresh
+- the small bars follow upstream's "Show usage consumed" setting like the big
+  ones, and upstream's set-up row stays above them while the thread's provider
+  still needs permission to read its sign-in (`needsUsageAccess`; both new in
+  0.1.16)
 
 - files: `packages/server/src/...` (HttpQuotaAccount), client usage/limits UI
 
 ## taskmon-bars.patch
 
-"Tasks" item in the thread details card (default-visible, LAST section below
-Context window): progress bars for long-running jobs tracked by the
+"Tasks" block in the thread details card (default-visible, last by default
+below Context window and Machine load, movable like the other blocks):
+progress bars for long-running jobs tracked by the
 opencode-taskmon (~/projects, not on github) pill -
 bars are read from `~/.local/state/taskmon/*.json` via a new `taskmon.list`
 server RPC (rate / ETA / stale, refreshed every 2.5s).
@@ -59,6 +64,8 @@ server RPC (rate / ETA / stale, refreshed every 2.5s).
   a new RPC must also go into the two exhaustive maps
   `RpcAuthorization.ts` (RPC_REQUIRED_SCOPES) and `RpcInstrumentation.ts`
 - client: `serverEnvironment.taskmonList` + thread-details items
+- item id `taskmon`, component `ThreadDetailsTaskmon.tsx`: 0.1.16 took
+  `tasks` / `ThreadDetailsTasks.tsx` for the agent's own task list
 
 ## repo layout
 
