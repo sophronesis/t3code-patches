@@ -21,6 +21,12 @@
 # files, written by the `taskmon` helper), read by a new `taskmon.list`
 # server rpc with rate / ETA / stale like the opencode plugin.
 #
+# safeguard-fallback.patch - when a claude run settles on a safeguards
+# violation, a server worker re-dispatches the turn on
+# `safeguardFallbackModelSelection` (settings.json), switching the thread's
+# provider exactly like a manual model-picker switch + continue. one retry
+# per run, claude driver only (kind `claudeAgent`). null (default) = off.
+#
 # patches are applied to the SOURCE and the whole app is rebuilt (not sed on
 # the minified client dist): the desktop app's libexec/t3code/apps/server is a
 # symlink into the UNWRAPPED out, so dist hacks never reach the desktop
@@ -48,6 +54,7 @@ let
       ./../../../patches/unfold-runs.patch
       ./../../../patches/usage-bars.patch
       ./../../../patches/taskmon-bars.patch
+      ./../../../patches/safeguard-fallback.patch
     ];
   });
 in

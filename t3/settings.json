@@ -1610,6 +1610,10 @@
       "modelOrder": []
     }
   },
+  "safeguardFallbackModelSelection": {
+    "instanceId": "opencode",
+    "model": "zai-coding-plan/glm-5.3-flash"
+  },
   "projectSettingsFolded": true,
   "idleCompaction": "onReturn",
   "backgroundActivity": {

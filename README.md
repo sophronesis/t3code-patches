@@ -11,10 +11,11 @@ git apply --check patches/unfold-runs.patch   # verify first
 git apply patches/unfold-runs.patch
 git apply patches/usage-bars.patch
 git apply patches/taskmon-bars.patch
+git apply patches/safeguard-fallback.patch
 ```
 
 or let nix do it: [`nix/packages/t3code-unfolded/package.nix`](nix/packages/t3code-unfolded/package.nix)
-injects all three into `t3code.unwrapped.patches` and rebuilds from source.
+injects all four into `t3code.unwrapped.patches` and rebuilds from source.
 Canonical source of truth for the nix packaging is
 `packages/t3code-unfolded/` in the nixos config (~/.config/nixos, not on github);
 this repo mirrors it with patch paths adjusted.
@@ -67,10 +68,42 @@ server RPC (rate / ETA / stale, refreshed every 2.5s).
 - item id `taskmon`, component `ThreadDetailsTaskmon.tsx`: 0.1.16 took
   `tasks` / `ThreadDetailsTasks.tsx` for the agent's own task list
 
+## safeguard-fallback.patch
+
+When a claude (opus) run settles on a safeguards violation, a server worker
+automatically re-dispatches the turn on a fallback model - the same thing as
+a manual model-picker switch + continue, with the provider context handoff.
+Configured via `~/.t3/userdata/settings.json` (watched live, null = off):
+
+```json
+"safeguardFallbackModelSelection": {
+  "instanceId": "opencode",
+  "model": "zai-coding-plan/glm-5.3-flash"
+}
+```
+
+- the claude CLI surfaces the flag as terminal error text ("API Error: 400
+  Request rejected by a safeguard." / "safeguards flagged this message");
+  the worker matches `/safeguard/i` on the run's ROOT provider failure only
+  (assistant text never lands in error items)
+- deterministic command/message ids (`safeguard-resume:<threadId>:<runId>`)
+  collapse the run-failed and error-item event triggers into one dispatch
+- guards keep it one-shot and claude-only: latest executed run of a live,
+  non-delegated thread, failure class != usage_limit (the existing
+  usage-limit auto-resume owns that loop), driver kind == `claudeAgent`,
+  fallback != the thread's current selection - the fallback provider's own
+  refusals never cascade
+- usage-limit pause/resume is untouched; polite in-text refusals don't fire
+  it (no failure is recorded for them)
+
+- files: `apps/server/src/orchestration-v2/SafeguardFallbackWorker.ts` (+ pure
+  helpers in `safeguardFallback.ts`, tests in `SafeguardFallbackWorker.test.ts`,
+  wiring in `runtimeLayer.ts`), settings field in `packages/contracts/src/settings.ts`
+
 ## repo layout
 
 ```
-patches/                      the three source patches (canonical: nixos config packages/t3code-unfolded/)
+patches/                      the four source patches (canonical: nixos config packages/t3code-unfolded/)
 nix/packages/t3code-unfolded/ standalone nix package wrapping llm-agents t3code with the patches
 t3/                           drop-in ~/.t3/userdata config (settings, keybindings, theme)
 opencode/                     drop-in ~/.config/opencode config - the GLOBAL opencode

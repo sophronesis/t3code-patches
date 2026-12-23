@@ -1,0 +1,608 @@
+t3code-unfolded: auto-continue safeguard-flagged opus turns on a fallback model.
+
+when a claude run settles on a safeguards violation, a new server worker
+re-dispatches the turn on the `safeguardFallbackModelSelection` setting:
+it sends "Continue where you left off." as a server message carrying the
+fallback modelSelection, which switches the thread's provider
+(thread.provider-switched + context handoff) exactly like a manual
+model-picker switch + continue.
+
+- the claude CLI surfaces the flag as terminal error text ("API Error: 400
+  Request rejected by a safeguard." / "safeguards flagged this message");
+  both known wordings share "safeguard", so the worker matches /safeguard/i
+  on the run's ROOT provider failure only (assistant text never lands in
+  error items).
+- SafeguardFallbackWorker.ts: domain-event worker on run failed / error
+  turn-item events -> validate from the settled projection -> dispatch.
+  the sink applies events to the projection store before publishing them,
+  so reads see settled state. deterministic command/message ids
+  (`safeguard-resume:<threadId>:<runId>`) collapse the two event triggers
+  into one dispatch; a reused commandId is rejected downstream, which the
+  worker logs and drops.
+- guards keep it one-shot and claude-only: latest executed run of a live,
+  non-delegated thread, failure class != usage_limit (the existing
+  usage-limit auto-resume owns that loop), driver == claudeAgent (the
+  native claude driver kind), fallback != the thread's current selection.
+  once the continuation run exists it is the latest run, so the guards go
+  quiet - no switch loops, glm refusals never cascade.
+- settings: `safeguardFallbackModelSelection` (null = off) next to
+  fallbackModelSelection; set it in ~/.t3/userdata/settings.json, e.g.
+  {"instanceId": "opencode", "model": "zai-coding-plan/glm-5.3-flash"}.
+  watched live; no UI picker in this patch.
+- tests: SafeguardFallbackWorker.test.ts - fires once on a safeguard
+  claude failure with the right ids/model/target; silent when disabled,
+  on an ordinary failure text, on a non-claude instance, or when a newer
+  run already executed.
+
+diff --git a/apps/server/src/orchestration-v2/SafeguardFallbackWorker.test.ts b/apps/server/src/orchestration-v2/SafeguardFallbackWorker.test.ts
+new file mode 100644
+index 00000000..5c80ac78
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/SafeguardFallbackWorker.test.ts
+@@ -0,0 +1,344 @@
++import { assert, describe, it } from "@effect/vitest";
++import {
++  CommandId,
++  type MessageId,
++  type ModelSelection,
++  type OrchestrationV2Command,
++  type OrchestrationV2DomainEvent,
++  ProviderInstanceId,
++  RunId,
++  ThreadId,
++} from "@t3tools/contracts";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Queue from "effect/Queue";
++import * as Ref from "effect/Ref";
++import * as Stream from "effect/Stream";
++
++import * as ServerSettings from "../serverSettings.ts";
++import * as Orchestrator from "./Orchestrator.ts";
++import * as ProjectionStore from "./ProjectionStore.ts";
++import * as SafeguardFallbackWorker from "./SafeguardFallbackWorker.ts";
++import * as ThreadManagement from "./ThreadManagementService.ts";
++
++const CLAUDE_INSTANCE = "instance-claude";
++const OPENCODE_INSTANCE = "instance-opencode";
++const CLAUDE_SELECTION: ModelSelection = {
++  instanceId: ProviderInstanceId.make(CLAUDE_INSTANCE),
++  model: "claude-opus-5-5",
++};
++const FALLBACK: ModelSelection = {
++  instanceId: ProviderInstanceId.make(OPENCODE_INSTANCE),
++  model: "zai-coding-plan/glm-5.3-flash",
++};
++
++const threadId = ThreadId.make("thread-safeguard");
++const runId = RunId.make("run-safeguard-1");
++
++interface Harness {
++  readonly events: Queue.Queue<OrchestrationV2DomainEvent>;
++  readonly dispatched: Ref.Ref<ReadonlyArray<OrchestrationV2Command>>;
++  readonly setRecords: (records: {
++    readonly thread: unknown;
++    readonly runs: ReadonlyArray<unknown>;
++    readonly turnItems: ReadonlyArray<unknown>;
++  }) => Effect.Effect<void>;
++  readonly layer: Layer.Layer<never, never, never>;
++}
++
++const makeHarness = (options?: {
++  readonly safeguardFallbackModelSelection?: ModelSelection | null;
++}): Effect.Effect<Harness> =>
++  Effect.gen(function* () {
++    const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
++    const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2Command>>([]);
++    const dispatchedIds = yield* Ref.make<ReadonlySet<CommandId>>(new Set());
++    const records = yield* Ref.make({
++      thread: {
++        id: threadId,
++        providerInstanceId: CLAUDE_SELECTION.instanceId,
++        modelSelection: CLAUDE_SELECTION,
++        archivedAt: null,
++        deletedAt: null,
++        delegatedFrom: null,
++        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
++      } as unknown,
++      runs: [
++        {
++          id: runId,
++          threadId,
++          ordinal: 1,
++          providerInstanceId: ProviderInstanceId.make(CLAUDE_INSTANCE),
++          modelSelection: CLAUDE_SELECTION,
++          status: "failed",
++          requestedAt: "2026-12-22T10:00:00.000Z",
++          startedAt: "2026-12-22T10:00:01.000Z",
++          completedAt: "2026-12-22T10:05:00.000Z",
++          userMessageId: "msg-1" as MessageId,
++          rootNodeId: "node-1",
++          activeAttemptId: null,
++          providerThreadId: null,
++          checkpointId: null,
++          contextHandoffId: null,
++        } as unknown,
++      ],
++      turnItems: [
++        {
++          id: "item-error-1",
++          type: "error",
++          status: "failed",
++          runId,
++          nodeId: "node-1",
++          ordinal: 7,
++          updatedAt: "2026-12-22T10:05:00.000Z",
++          failure: {
++            class: "provider_error",
++            message: "API Error: 400 Request rejected by a safeguard.",
++            code: "api_error_400",
++            retryable: false,
++          },
++        } as unknown,
++      ],
++    });
++    const layer = SafeguardFallbackWorker.layer.pipe(
++      Layer.provide(
++        Layer.mergeAll(
++          Layer.mock(ThreadManagement.ThreadManagementService)({
++            // The EventSink rejects a reused commandId; mirror that so the deterministic ids
++            // prove the worker collapses duplicate triggers into one continuation.
++            dispatch: (command: OrchestrationV2Command) =>
++              Effect.gen(function* () {
++                const seen = yield* Ref.get(dispatchedIds);
++                assert.isFalse(Array.from(seen).includes(command.commandId));
++                yield* Ref.update(dispatchedIds, (current) => new Set([...current, command.commandId]));
++                yield* Ref.update(dispatched, (current) => [...current, command]);
++                return {} as never;
++              }),
++          }),
++          Layer.mock(ProjectionStore.ProjectionStoreV2)({
++            getThreadRecords: () => Effect.map(Ref.get(records), (current) => current as never),
++          }),
++          Layer.mock(Orchestrator.OrchestratorV2)({
++            streamDomainEvents: Stream.fromQueue(events),
++          }),
++          Layer.mock(ServerSettings.ServerSettingsService)({
++            getSettings: Effect.succeed({
++              safeguardFallbackModelSelection:
++                options?.safeguardFallbackModelSelection === undefined
++                  ? FALLBACK
++                  : options.safeguardFallbackModelSelection,
++              providerInstances: {
++                [CLAUDE_INSTANCE]: { driver: "claudeAgent", config: {} },
++                [OPENCODE_INSTANCE]: { driver: "opencode", config: {} },
++              },
++            } as never),
++          }),
++        ),
++      ),
++    );
++    return {
++      events,
++      dispatched,
++      setRecords: (next) => Ref.set(records, next),
++      layer,
++    };
++  });
++
++const runFailedEvent = (id: RunId): OrchestrationV2DomainEvent =>
++  ({
++    type: "run.updated",
++    id: "event-run-1",
++    threadId,
++    runId: id,
++    occurredAt: "2026-12-22T10:05:00.000Z",
++    payload: { id, status: "failed" },
++  }) as never;
++
++const errorItemEvent = (message: string): OrchestrationV2DomainEvent =>
++  ({
++    type: "turn-item.updated",
++    id: "event-item-1",
++    threadId,
++    runId,
++    occurredAt: "2026-12-22T10:05:00.000Z",
++    payload: {
++      id: "item-error-1",
++      type: "error",
++      status: "failed",
++      runId,
++      failure: { class: "provider_error", message, code: "api_error_400", retryable: false },
++    },
++  }) as never;
++
++/** Let the forked worker fiber drain the offered events. */
++const settle: Effect.Effect<void> = Effect.void.pipe(
++  Effect.andThen(Effect.yieldNow),
++  Effect.andThen(Effect.yieldNow),
++  Effect.andThen(Effect.yieldNow),
++  Effect.andThen(Effect.yieldNow),
++  Effect.andThen(Effect.yieldNow),
++);
++
++describe("SafeguardFallbackWorker", () => {
++  it.effect("continues a safeguard-flagged claude run on the fallback model", () =>
++    Effect.gen(function* () {
++      const harness = yield* makeHarness();
++      yield* Queue.offer(
++        harness.events,
++        errorItemEvent("API Error: 400 Request rejected by a safeguard."),
++      );
++      yield* Queue.offer(harness.events, runFailedEvent(runId));
++      yield* settle.pipe(Effect.provide(harness.layer));
++      const commands = yield* Ref.get(harness.dispatched);
++      assert.lengthOf(commands, 1);
++      const command = commands[0];
++      assert.equal(command?.type, "message.dispatch");
++      if (command?.type !== "message.dispatch") return;
++      assert.equal(command.threadId, threadId);
++      assert.deepEqual(command.modelSelection, FALLBACK);
++      assert.equal(command.text, "Continue where you left off.");
++      assert.equal(command.commandId, `safeguard-resume:${threadId}:${runId}`);
++      assert.equal(command.messageId, `safeguard-resume:${threadId}:${runId}`);
++    }),
++  );
++
++  it.effect("does nothing when the fallback setting is null", () =>
++    Effect.gen(function* () {
++      const harness = yield* makeHarness({ safeguardFallbackModelSelection: null });
++      yield* Queue.offer(harness.events, runFailedEvent(runId));
++      yield* settle.pipe(Effect.provide(harness.layer));
++      const commands = yield* Ref.get(harness.dispatched);
++      assert.lengthOf(commands, 0);
++    }),
++  );
++
++  it.effect("does nothing for an ordinary provider failure", () =>
++    Effect.gen(function* () {
++      const harness = yield* makeHarness();
++      yield* Queue.offer(
++        harness.events,
++        errorItemEvent("Claude gave up after repeated API errors."),
++      );
++      yield* Queue.offer(harness.events, runFailedEvent(runId));
++      yield* settle.pipe(Effect.provide(harness.layer));
++      const commands = yield* Ref.get(harness.dispatched);
++      assert.lengthOf(commands, 0);
++    }),
++  );
++
++  it.effect("does nothing when the failing instance is not claude", () =>
++    Effect.gen(function* () {
++      const harness = yield* makeHarness();
++      yield* harness.setRecords({
++        thread: {
++          id: threadId,
++          providerInstanceId: ProviderInstanceId.make(OPENCODE_INSTANCE),
++          modelSelection: CLAUDE_SELECTION,
++          archivedAt: null,
++          deletedAt: null,
++          delegatedFrom: null,
++          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
++        },
++        runs: [
++          {
++            id: runId,
++            threadId,
++            ordinal: 1,
++            providerInstanceId: ProviderInstanceId.make(OPENCODE_INSTANCE),
++            modelSelection: CLAUDE_SELECTION,
++            status: "failed",
++            requestedAt: "2026-12-22T10:00:00.000Z",
++            startedAt: "2026-12-22T10:00:01.000Z",
++            completedAt: "2026-12-22T10:05:00.000Z",
++            userMessageId: "msg-1" as MessageId,
++            rootNodeId: "node-1",
++            activeAttemptId: null,
++            providerThreadId: null,
++            checkpointId: null,
++            contextHandoffId: null,
++          } as unknown,
++        ],
++        turnItems: [
++          {
++            id: "item-error-1",
++            type: "error",
++            status: "failed",
++            runId,
++            nodeId: "node-1",
++            ordinal: 7,
++            updatedAt: "2026-12-22T10:05:00.000Z",
++            failure: {
++              class: "provider_error",
++              message: "API Error: 400 Request rejected by a safeguard.",
++              code: "api_error_400",
++              retryable: false,
++            },
++          } as unknown,
++        ],
++      });
++      yield* Queue.offer(harness.events, runFailedEvent(runId));
++      yield* settle.pipe(Effect.provide(harness.layer));
++      const commands = yield* Ref.get(harness.dispatched);
++      assert.lengthOf(commands, 0);
++    }),
++  );
++
++  it.effect("does nothing once a newer run has executed", () =>
++    Effect.gen(function* () {
++      const harness = yield* makeHarness();
++      const laterRun = RunId.make("run-after-1");
++      yield* harness.setRecords({
++        thread: {
++          id: threadId,
++          providerInstanceId: ProviderInstanceId.make(CLAUDE_INSTANCE),
++          modelSelection: CLAUDE_SELECTION,
++          archivedAt: null,
++          deletedAt: null,
++          delegatedFrom: null,
++          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
++        },
++        runs: [
++          {
++            id: runId,
++            threadId,
++            ordinal: 1,
++            providerInstanceId: ProviderInstanceId.make(CLAUDE_INSTANCE),
++            modelSelection: CLAUDE_SELECTION,
++            status: "failed",
++            requestedAt: "2026-12-22T10:00:00.000Z",
++            startedAt: "2026-12-22T10:00:01.000Z",
++            completedAt: "2026-12-22T10:05:00.000Z",
++            userMessageId: "msg-1" as MessageId,
++            rootNodeId: "node-1",
++            activeAttemptId: null,
++            providerThreadId: null,
++            checkpointId: null,
++            contextHandoffId: null,
++          } as unknown,
++          {
++            id: laterRun,
++            threadId,
++            ordinal: 2,
++            providerInstanceId: ProviderInstanceId.make(CLAUDE_INSTANCE),
++            modelSelection: CLAUDE_SELECTION,
++            status: "completed",
++            requestedAt: "2026-12-22T10:06:00.000Z",
++            startedAt: "2026-12-22T10:06:01.000Z",
++            completedAt: "2026-12-22T10:07:00.000Z",
++            userMessageId: "msg-2" as MessageId,
++            rootNodeId: "node-2",
++            activeAttemptId: null,
++            providerThreadId: null,
++            checkpointId: null,
++            contextHandoffId: null,
++          } as unknown,
++        ],
++        turnItems: [],
++      });
++      yield* Queue.offer(harness.events, runFailedEvent(runId));
++      yield* settle.pipe(Effect.provide(harness.layer));
++      const commands = yield* Ref.get(harness.dispatched);
++      assert.lengthOf(commands, 0);
++    }),
++  );
++});
+diff --git a/apps/server/src/orchestration-v2/SafeguardFallbackWorker.ts b/apps/server/src/orchestration-v2/SafeguardFallbackWorker.ts
+new file mode 100644
+index 00000000..4a57bbe0
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/SafeguardFallbackWorker.ts
+@@ -0,0 +1,89 @@
++import { RunId, ThreadId, type OrchestrationV2DomainEvent } from "@t3tools/contracts";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Stream from "effect/Stream";
++
++import { forkParked } from "../serverActivation.ts";
++import * as ServerSettings from "../serverSettings.ts";
++import * as Orchestrator from "./Orchestrator.ts";
++import * as ProjectionStore from "./ProjectionStore.ts";
++import { SAFEGUARD_FAILURE_PATTERN, safeguardResumeCommand } from "./safeguardFallback.ts";
++import * as ThreadManagement from "./ThreadManagementService.ts";
++
++const make = Effect.gen(function* () {
++  const orchestrator = yield* Orchestrator.OrchestratorV2;
++  const threads = yield* ThreadManagement.ThreadManagementService;
++  const projections = yield* ProjectionStore.ProjectionStoreV2;
++  const settings = yield* ServerSettings.ServerSettingsService;
++
++  // Every projection read sees events already applied: the sink applies to the store before it
++  // publishes to the domain stream, so both triggers below validate against settled state.
++  const maybeResume = Effect.fn("SafeguardFallbackWorker.maybeResume")(function* (
++    threadId: ThreadId,
++    runId: RunId,
++  ) {
++    const preferences = yield* settings.getSettings.pipe(Effect.orDie);
++    const fallback = preferences.safeguardFallbackModelSelection;
++    if (fallback === null) return;
++    const records = yield* projections.getThreadRecords(threadId, ["runs", "turnItems"], {
++      turnItemRunIds: [runId],
++    });
++    const command = safeguardResumeCommand({
++      threadId,
++      runId,
++      thread: records.thread,
++      runs: records.runs,
++      turnItems: records.turnItems,
++      fallback,
++      driverOf: (instanceId) => preferences.providerInstances[instanceId]?.driver ?? instanceId,
++    });
++    if (command === null) return;
++    yield* threads.dispatch(command).pipe(
++      Effect.catchCause((cause) =>
++        Effect.logWarning("orchestration-v2.safeguard-fallback.dispatch-failed", {
++          threadId,
++          runId,
++          cause,
++        }),
++      ),
++    );
++  });
++
++  return Stream.runForEach(orchestrator.streamDomainEvents, (event: OrchestrationV2DomainEvent) => {
++    if (event.type === "run.updated" && event.payload.status === "failed") {
++      return maybeResume(event.threadId, event.payload.id).pipe(
++        Effect.catchCause((cause) =>
++          Effect.logWarning("orchestration-v2.safeguard-fallback.trigger-failed", {
++            threadId: event.threadId,
++            runId: event.payload.id,
++            cause,
++          }),
++        ),
++      );
++    }
++    if (
++      event.type === "turn-item.updated" &&
++      event.payload.type === "error" &&
++      event.payload.status === "failed" &&
++      SAFEGUARD_FAILURE_PATTERN.test(event.payload.failure.message)
++    ) {
++      return maybeResume(event.threadId, event.payload.runId).pipe(
++        Effect.catchCause((cause) =>
++          Effect.logWarning("orchestration-v2.safeguard-fallback.trigger-failed", {
++            threadId: event.threadId,
++            runId: event.payload.runId,
++            cause,
++          }),
++        ),
++      );
++    }
++    return Effect.void;
++  });
++});
++
++export const layer = Layer.effectDiscard(
++  Effect.gen(function* () {
++    const loop = yield* make;
++    yield* forkParked(loop);
++  }),
++);
+diff --git a/apps/server/src/orchestration-v2/runtimeLayer.ts b/apps/server/src/orchestration-v2/runtimeLayer.ts
+index 8da2e848..7b08eab6 100644
+--- a/apps/server/src/orchestration-v2/runtimeLayer.ts
++++ b/apps/server/src/orchestration-v2/runtimeLayer.ts
+@@ -1,6 +1,7 @@
+ import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
+ import * as GuestShareService from "../guest/GuestShareService.ts";
+ import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
++import * as SafeguardFallbackWorker from "./SafeguardFallbackWorker.ts";
+ import * as Scheduler from "../scheduling/Scheduler.ts";
+ import * as Layer from "effect/Layer";
+ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+@@ -439,6 +440,9 @@ export const layerProduction = Layer.mergeAll(
+   UsageLimitRecoveryWorker.layer.pipe(
+     Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
+   ),
++  SafeguardFallbackWorker.layer.pipe(
++    Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
++  ),
+   layerAgentSessionScannerProvided,
+   layerAgentSessionImporterProvided,
+   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
+diff --git a/apps/server/src/orchestration-v2/safeguardFallback.ts b/apps/server/src/orchestration-v2/safeguardFallback.ts
+new file mode 100644
+index 00000000..7bc9d609
+--- /dev/null
++++ b/apps/server/src/orchestration-v2/safeguardFallback.ts
+@@ -0,0 +1,73 @@
++import {
++  CommandId,
++  isDelegatedAppThread,
++  MessageId,
++  type ModelSelection,
++  type OrchestrationV2Command,
++  type OrchestrationV2ProviderFailure,
++  type OrchestrationV2Run,
++  type OrchestrationV2ThreadProjection,
++  type OrchestrationV2TurnItem,
++  type ProviderInstanceId,
++} from "@t3tools/contracts";
++import { modelSelectionsEqual } from "@t3tools/shared/model";
++import {
++  latestExecutedRun,
++  latestRootProviderFailure,
++} from "@t3tools/shared/orchestrationV2ThreadError";
++
++/**
++ * The claude CLI surfaces a safeguards refusal as the terminal error text, and both known
++ * wordings ("Request rejected by a safeguard", "safeguards flagged this message") share
++ * "safeguard". Only provider failures carry it: assistant text never lands in an error item.
++ */
++export const SAFEGUARD_FAILURE_PATTERN = /safeguard/i;
++
++export const isSafeguardFailure = (failure: OrchestrationV2ProviderFailure): boolean =>
++  // Usage limits own the retry loop that already exists; never race it.
++  failure.class !== "usage_limit" && SAFEGUARD_FAILURE_PATTERN.test(failure.message);
++
++/**
++ * The command that continues a safeguard-flagged run on the fallback model, or null when this
++ * run must not continue: the guards below keep the worker one-shot per run and claude-only, so
++ * a fallback provider's own failures can never cascade into a switch loop.
++ */
++export function safeguardResumeCommand(input: {
++  readonly threadId: OrchestrationV2ThreadProjection["thread"]["id"];
++  /** The run the triggering event named; it must still be the thread's latest executed run. */
++  readonly runId: OrchestrationV2Run["id"];
++  readonly thread: OrchestrationV2ThreadProjection["thread"];
++  readonly runs: ReadonlyArray<OrchestrationV2Run>;
++  readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
++  readonly fallback: ModelSelection;
++  /** Provider instance id to its driver; the settings fallback is included. */
++  readonly driverOf: (instanceId: ProviderInstanceId) => string;
++}): OrchestrationV2Command | null {
++  const { threadId, runId, thread, runs, turnItems, fallback, driverOf } = input;
++  if (thread.archivedAt !== null || thread.deletedAt !== null) return null;
++  // A delegated thread's owner owns its recovery.
++  if (isDelegatedAppThread(thread)) return null;
++  // Only the thread's latest executed run falls back; anything newer means a person or another
++  // worker already moved on, and once the continuation run exists this guard goes quiet.
++  const source = latestExecutedRun(runs);
++  if (source === null || source.id !== runId || source.status !== "failed") return null;
++  const failure = latestRootProviderFailure(source, turnItems);
++  if (failure === null || !isSafeguardFailure(failure)) return null;
++  // The native claude driver kind is "claudeAgent" (ClaudeDriver.ts), not "claude".
++  if (driverOf(source.providerInstanceId) !== "claudeAgent") return null;
++  // Continuing on the configured fallback while the thread already runs it would loop.
++  if (modelSelectionsEqual(thread.modelSelection, fallback)) return null;
++  const identity = `${threadId}:${source.id}`;
++  return {
++    type: "message.dispatch",
++    commandId: CommandId.make(`safeguard-resume:${identity}`),
++    messageId: MessageId.make(`safeguard-resume:${identity}`),
++    threadId,
++    text: "Continue where you left off.",
++    attachments: [],
++    modelSelection: fallback,
++    dispatchMode: { type: "start_immediately" },
++    createdBy: "agent",
++    creationSource: "server",
++  };
++}
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index e37a63ec..2f4e0068 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -1526,6 +1526,13 @@ export const ServerSettings = Schema.Struct({
+   fallbackModelSelection: Schema.NullOr(ModelSelection).pipe(
+     Schema.withDecodingDefault(Effect.succeed(null)),
+   ),
++  /**
++   * When a claude run settles on a safeguards violation, the server re-dispatches the turn on
++   * this model (switching the thread's provider), once per run. Null disables the fallback.
++   */
++  safeguardFallbackModelSelection: Schema.NullOr(ModelSelection).pipe(
++    Schema.withDecodingDefault(Effect.succeed(null)),
++  ),
+   defaultRuntimeMode: RuntimeMode.pipe(
+     Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE)),
+   ),
+@@ -2266,6 +2273,7 @@ export const ServerSettingsPatch = Schema.Struct({
+   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
+   fallbackModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
++  safeguardFallbackModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+   /** Replaces each project's override set; null removes it. Omitted providerInstances retains its stored value. */
+   projectSettingsOverrides: Schema.optionalKey(
+     Schema.Record(
