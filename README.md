@@ -141,6 +141,8 @@ t3/                           drop-in ~/.t3/userdata config (settings, keybindin
 opencode/                     drop-in ~/.config/opencode config - the GLOBAL opencode
                               config that t3code's four embedded opencode providers share
                               (custom providers, MCP servers, LSP, plugins, agents)
+claude/taskmon.md             the taskmon block of ~/.claude/CLAUDE.md - tells claude code to
+                              put a progress pill on every long job
 plugins/opencode-taskmon/     full opencode-taskmon plugin source + the `taskmon` CLI
                               (canonical: ~/projects/opencode-taskmon, mirrored in
                               opencode-desktop-patches/plugins/ too)
