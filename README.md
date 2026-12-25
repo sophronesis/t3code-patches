@@ -34,6 +34,8 @@ it).
 
 ## usage-bars.patch
 
+<img src="images/usage-bars.png" width="300" alt="thread details card with small usage bars for every subscription">
+
 Subscription limits as bars everywhere:
 
 - **Usage -> Limits**: http quota accounts (fed by a local
@@ -74,6 +76,8 @@ server RPC (rate / ETA / stale, refreshed every 2.5s).
 
 ## safeguard-fallback.patch
 
+<img src="images/safeguard-fallback.png" width="700" alt="a safeguards error, the context handoff to the fallback model and the automatic continue message">
+
 When a claude (opus) run settles on a safeguards violation, a server worker
 automatically re-dispatches the turn on a fallback model - the same thing as
 a manual model-picker switch + continue, with the provider context handoff.
@@ -106,6 +110,8 @@ Configured via `~/.t3/userdata/settings.json` (watched live, null = off):
 
 ## mcp-origin.patch
 
+<img src="images/mcp-origin.png" width="620" alt="tool rows with the mcp server in brackets after the tool name">
+
 MCP tool rows in the chat timeline name the server they come from, in a darker
 gray after the tool: `Sessions Search (tardigrade)` instead of
 `Sessions Search`. Finished rows and the live row both.
@@ -126,6 +132,7 @@ gray after the tool: `Sessions Search (tardigrade)` instead of
 ```
 patches/                      the five source patches (canonical: nixos config packages/t3code-unfolded/)
 nix/packages/t3code-unfolded/ standalone nix package wrapping llm-agents t3code with the patches
+images/                       screenshots for this README
 t3/                           drop-in ~/.t3/userdata config (settings, keybindings, theme)
 opencode/                     drop-in ~/.config/opencode config - the GLOBAL opencode
                               config that t3code's four embedded opencode providers share
