@@ -23,6 +23,10 @@ t3code-unfolded: subscription limits as bars everywhere.
   upstream's set-up row stays above them while the thread's own provider
   still needs permission to read its sign-in (needsUsageAccess).
 
+- a pool with a single account is titled with that account's own name (the
+  provider's display name in settings), not the driver's, so two logins of one
+  provider read "Claude Personal" and "Claude Corporate".
+
 diff --git a/apps/server/src/provider/Drivers/ClaudeDriver.ts b/apps/server/src/provider/Drivers/ClaudeDriver.ts
 index c0fcb99c..a9b8b7b4 100644
 --- a/apps/server/src/provider/Drivers/ClaudeDriver.ts
@@ -126,20 +130,21 @@ index e423db4c..9006b024 100644
    providerInstanceId: ProviderInstanceId | null,
    sources: UsageLimitSourceSnapshots,
 diff --git a/apps/web/src/components/chat/ThreadDetailsUsage.tsx b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
-index 661987ce..42051094 100644
+index 661987ce..54b2da37 100644
 --- a/apps/web/src/components/chat/ThreadDetailsUsage.tsx
 +++ b/apps/web/src/components/chat/ThreadDetailsUsage.tsx
-@@ -8,7 +8,9 @@ import {
+@@ -8,7 +8,10 @@ import {
    type UsageLimitSourceSnapshots,
  } from "@t3tools/contracts";
  import {
 +  displayLimitWindows,
    type LimitPace,
 +  type LimitPool,
++  limitPoolName,
    type LimitPoolWindow,
    paceOf,
    paceRemainingPercent,
-@@ -16,6 +18,7 @@ import {
+@@ -16,6 +19,7 @@ import {
    usageLimitDisplayPercent,
  } from "@t3tools/shared/usageLimits";
  import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
@@ -147,7 +152,7 @@ index 661987ce..42051094 100644
  import { Link } from "@tanstack/react-router";
  import { msg, useGT, useMessages } from "gt-react";
  import { useId, useState, type ReactNode } from "react";
-@@ -31,13 +34,16 @@ import { formatUpcomingTimestamp } from "../../timestampFormat";
+@@ -31,13 +35,16 @@ import { formatUpcomingTimestamp } from "../../timestampFormat";
  import { Button } from "../ui/button";
  import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
  import { UsageAccessDialog } from "../usage/UsageAccessDialog";
@@ -165,7 +170,7 @@ index 661987ce..42051094 100644
  } from "./ThreadDetailsUsage.logic";
  
  const PACE_LABEL: Record<LimitPace, string> = {
-@@ -62,7 +68,10 @@ function limitTone(left: number): UsageTone {
+@@ -62,7 +69,10 @@ function limitTone(left: number): UsageTone {
    return null;
  }
  
@@ -177,7 +182,7 @@ index 661987ce..42051094 100644
  export function ThreadDetailsUsage({
    environmentId,
    providerInstanceId,
-@@ -73,9 +82,11 @@ export function ThreadDetailsUsage({
+@@ -73,9 +83,11 @@ export function ThreadDetailsUsage({
    const gt = useGT();
    const nowMinute = useNowMinute();
    const now = Date.parse(`${nowMinute}:00Z`);
@@ -191,7 +196,7 @@ index 661987ce..42051094 100644
  
    return (
      <ThreadDetailsSection
-@@ -85,28 +96,117 @@ export function ThreadDetailsUsage({
+@@ -85,28 +97,118 @@ export function ThreadDetailsUsage({
        data-thread-details-compact-rows
      >
        <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
@@ -232,7 +237,8 @@ index 661987ce..42051094 100644
 +/** One provider or quota account: its name, then a bar per window. */
 +function PoolGroup({ pool, now }: { readonly pool: LimitPool; readonly now: number }) {
 +  const quota = pool.accounts[0]?.quota;
-+  const label = quota?.label ?? providerClients.get(pool.driver)?.label ?? String(pool.driver);
++  const label =
++    limitPoolName(pool) ?? providerClients.get(pool.driver)?.label ?? String(pool.driver);
 +  const color = poolColor(pool);
 +  return (
 +    <>
@@ -320,7 +326,7 @@ index 661987ce..42051094 100644
  function InstanceRows({
    limits,
    now,
-@@ -310,7 +410,15 @@ function LimitRow({
+@@ -310,7 +412,15 @@ function LimitRow({
    );
  }
  
@@ -337,7 +343,7 @@ index 661987ce..42051094 100644
    const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
    const gt = useGT();
    const m = useMessages();
-@@ -318,6 +426,9 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
+@@ -318,6 +428,9 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
    const left = window.remainingPercent;
    const displayed = usageLimitDisplayPercent(left, showUsed);
    const accounts = window.members.length;
@@ -347,7 +353,7 @@ index 661987ce..42051094 100644
    const from = poolSources(window);
    const sourceLabels = [...from.hubs, ...(from.signedIn ? [gt`Signed-in accounts`] : [])];
    const next = nextPoolReset(window, now);
-@@ -330,7 +441,15 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
+@@ -330,7 +443,15 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
          }
        : null;
    const details = [
@@ -364,7 +370,7 @@ index 661987ce..42051094 100644
      next && reset
        ? accounts > 1
          ? gt`+${{ percent: next.restoresPercent }}% in ${{ duration: reset.duration }} · ${{ time: reset.time }}`
-@@ -342,6 +461,7 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
+@@ -342,6 +463,7 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
      <UsageRow
        label={window.label}
        fill={displayed}
@@ -372,7 +378,7 @@ index 661987ce..42051094 100644
        tone={limitTone(left)}
        tick={
          window.paceRemainingPercent === null
-@@ -378,6 +498,7 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
+@@ -378,6 +500,7 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
  export function UsageRow({
    label,
    fill,
@@ -380,7 +386,7 @@ index 661987ce..42051094 100644
    tone,
    tick = null,
    value,
-@@ -390,6 +511,8 @@ export function UsageRow({
+@@ -390,6 +513,8 @@ export function UsageRow({
    readonly label: string;
    /** Bar fill from 0 to 100. Null hides the bar. */
    readonly fill: number | null;
@@ -389,7 +395,7 @@ index 661987ce..42051094 100644
    readonly tone: UsageTone;
    /** A marker on the bar, from 0 to 100. */
    readonly tick?: number | null;
-@@ -423,7 +546,8 @@ export function UsageRow({
+@@ -423,7 +548,8 @@ export function UsageRow({
          <span className="max-w-28 truncate text-muted-foreground group-hover:text-foreground">
            {label}
          </span>
@@ -399,7 +405,7 @@ index 661987ce..42051094 100644
            <span className="relative h-[3px] rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20 forced-colors:outline">
              {fill > 0 ? (
                <span
-@@ -449,7 +573,7 @@ export function UsageRow({
+@@ -449,7 +575,7 @@ export function UsageRow({
                />
              ) : null}
            </span>
@@ -409,10 +415,10 @@ index 661987ce..42051094 100644
            className={cn(
              // Text-only rows span the bar column so they never widen the shared value column.
 diff --git a/apps/web/src/components/usage/UsageLimitsPooled.tsx b/apps/web/src/components/usage/UsageLimitsPooled.tsx
-index 99aa4b90..0875f620 100644
+index 99aa4b90..8c4d93b5 100644
 --- a/apps/web/src/components/usage/UsageLimitsPooled.tsx
 +++ b/apps/web/src/components/usage/UsageLimitsPooled.tsx
-@@ -1,6 +1,6 @@
+@@ -1,12 +1,13 @@
  import {
    CHATGPT_USAGE_URL,
 -  collectHttpQuotaSources,
@@ -420,17 +426,25 @@ index 99aa4b90..0875f620 100644
    collectLimitAccounts,
    collectLimitPools,
    displayLimitWindows,
-@@ -762,7 +762,8 @@ function PoolSection({
+   type LimitAccount,
+   type LimitPool,
+   type LimitPoolMember,
++  limitPoolName,
+   type LimitPoolWindow,
+   paceRemainingPercent,
+   remainingPercent,
+@@ -762,7 +763,9 @@ function PoolSection({
    readonly links: readonly ExternalUsageLink[];
  }) {
    const color = barColor(pool.driver);
 -  const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
 +  const quota = pool.accounts[0]?.quota;
-+  const label = quota?.label ?? providerClients.get(pool.driver)?.label ?? String(pool.driver);
++  const label =
++    limitPoolName(pool) ?? providerClients.get(pool.driver)?.label ?? String(pool.driver);
    const windows = displayLimitWindows(pool);
    const m = useMessages();
    return (
-@@ -770,7 +771,7 @@ function PoolSection({
+@@ -770,7 +773,7 @@ function PoolSection({
        <div className="flex items-center gap-1">
          <h2 className="flex items-center gap-2 text-sm font-medium text-foreground">
            <ProviderInstanceIcon
@@ -439,7 +453,7 @@ index 99aa4b90..0875f620 100644
              displayName={label}
              indicatorBackground="var(--background)"
              className="size-5"
-@@ -807,13 +808,14 @@ export function UsageLimitsPooled({
+@@ -807,13 +810,14 @@ export function UsageLimitsPooled({
    readonly presentations: Parameters<typeof collectLimitAccounts>[0];
    readonly now: number;
  }) {
@@ -458,7 +472,7 @@ index 99aa4b90..0875f620 100644
    const notices = collectLimitNotices(presentations, m);
    const externalLinks = collectExternalUsageLinks(presentations, m);
    const unplacedLinks = externalLinks.filter(
-@@ -821,10 +823,7 @@ export function UsageLimitsPooled({
+@@ -821,10 +825,7 @@ export function UsageLimitsPooled({
    );
    return (
      <div className="flex flex-col gap-8">
@@ -470,7 +484,7 @@ index 99aa4b90..0875f620 100644
          <p className="text-sm text-muted-foreground">
            <T>No provider on the selected environments reports subscription limits.</T>
          </p>
-@@ -853,34 +852,6 @@ export function UsageLimitsPooled({
+@@ -853,34 +854,6 @@ export function UsageLimitsPooled({
            ) : null
          }
        </Popover>
@@ -548,7 +562,7 @@ index bf31e218..7d4e9b60 100644
    ),
  });
 diff --git a/packages/shared/src/usageLimits.ts b/packages/shared/src/usageLimits.ts
-index fdd4f06c..98ed8afe 100644
+index fdd4f06c..6e60b6fe 100644
 --- a/packages/shared/src/usageLimits.ts
 +++ b/packages/shared/src/usageLimits.ts
 @@ -324,6 +324,65 @@ export interface LimitAccount {
@@ -627,3 +641,19 @@ index fdd4f06c..98ed8afe 100644
        const sourceLabel = labelEnvironment
          ? `${presentation.entry.target.label} · ${source.label}`
          : source.label;
+@@ -552,6 +614,15 @@ export interface LimitPool {
+   readonly windows: readonly LimitPoolWindow[];
+ }
+ 
++/**
++ * What a pool of one account is called: the quota account's label or the provider's own name, so
++ * two logins of one provider (Claude Personal, Claude Corporate) are told apart. Null when shared.
++ */
++export function limitPoolName({ accounts }: LimitPool): string | null {
++  const [account] = accounts;
++  return account && accounts.length === 1 ? (account.quota?.label ?? account.displayName) : null;
++}
++
+ function hasDuplicateCursorTotal(pool: LimitPool): boolean {
+   if (pool.windows.length !== 2) return false;
+   const total = pool.windows.find((window) => window.id === "totalPercentUsed");

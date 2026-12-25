@@ -43,6 +43,9 @@ Subscription limits as bars everywhere:
   bridge accounts) as small bars grouped per provider
 - http quota accounts may set `accentColor` (#rrggbb) and `iconDriver`
   (logo), and their windows keep `windowDurationMins` (pace tick)
+- a pool with a single account is titled with that account's own name (the
+  provider's display name in settings), so two logins of one provider can be
+  told apart
 - drops the ClaudeDriver capabilities-probe TTL 5min -> 30s so claude bars
   follow the 60s provider health refresh
 - the small bars follow upstream's "Show usage consumed" setting like the big
