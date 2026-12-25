@@ -1,0 +1,194 @@
+t3code-unfolded: mcp tool rows name the server they come from.
+
+"Sessions Search" reads "Sessions Search (tardigrade)", the bracketed part in
+a darker gray (muted-foreground at 60%). finished rows and the live row both.
+
+- the name is the toolSource.name stored with the call, so older threads show
+  it too. only `mcp:` sources count: codex's browser / computer use sources
+  are not servers.
+- T3's own mcp tools are stored without a source and read "(t3-code)".
+- a row that is too narrow cuts the title, not the server name.
+
+diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.logic.ts b/apps/web/src/components/chat/TimelineWorkEntryRow.logic.ts
+index 894236bb..0976e195 100644
+--- a/apps/web/src/components/chat/TimelineWorkEntryRow.logic.ts
++++ b/apps/web/src/components/chat/TimelineWorkEntryRow.logic.ts
+@@ -155,6 +155,12 @@ ${{ input: JSON.stringify(input, null, 2) }}`),
+   return blocks.length > 0 ? blocks.join("\n\n") : null;
+ }
+ 
++/** The MCP server a tool call came from. T3's own tools are stored without a source. */
++export function workEntryMcpOrigin(workEntry: TimelineWorkEntry): string | null {
++  if (workEntry.toolSource?.key.startsWith("mcp:")) return workEntry.toolSource.name;
++  return resolveWorkEntryToolPresentation(workEntry, undefined, m) ? "t3-code" : null;
++}
++
+ export function workEntryIconName(workEntry: TimelineWorkEntry): WorkEntryIconName {
+   if (workEntry.structuredPayload?.type === "notification") {
+     if (workEntry.structuredPayload.outcome === "failed") return "circle-alert";
+diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
+index 1fed6242..375f61c5 100644
+--- a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
++++ b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
+@@ -88,6 +88,7 @@ import {
+   workEntryRawCommand,
+   buildToolCallExpandedBody,
+   workEntryIconName,
++  workEntryMcpOrigin,
+   sliceThoughtPreviewSource,
+   thoughtPreviewMarkdown,
+ } from "./TimelineWorkEntryRow.logic";
+@@ -266,6 +267,11 @@ export function ThreadReadLabel({
+   );
+ }
+ 
++/** Follows a tool's name: `Sessions Search (tardigrade)`. */
++export function McpOriginLabel({ origin }: { origin: string | null }) {
++  return origin ? <span className="shrink-0 text-muted-foreground/60">({origin})</span> : null;
++}
++
+ const toolCallExpandedBodyClassName =
+   "max-h-64 cursor-text overflow-auto whitespace-pre-wrap break-words font-mono text-secondary-label text-(length:--font-size-code,var(--text-2xs)) leading-relaxed select-text";
+ 
+@@ -681,7 +687,11 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
+         ? "text-secondary-label"
+         : "text-foreground/80";
+   const threadLabel = isReasoning ? null : threadReadLabel(previewText, workEntry, threadTarget, m);
+-  const accessiblePreview = [threadLabel?.text ?? previewText, answerPreview]
++  const mcpOrigin = workEntryMcpOrigin(workEntry);
++  const accessiblePreview = [
++    `${threadLabel?.text ?? previewText}${mcpOrigin ? ` (${mcpOrigin})` : ""}`,
++    answerPreview,
++  ]
+     .filter(Boolean)
+     .join(": ");
+   const accessibleDisplayText = showFailedIndicator
+@@ -748,7 +758,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
+             <span
+               ref={labelRef}
+               className={cn(
+-                answerPreview || mcpSignIn ? "min-w-0" : "min-w-0 flex-1",
++                answerPreview || mcpSignIn || mcpOrigin ? "min-w-0" : "min-w-0 flex-1",
+                 wrapLabel ? "whitespace-pre-wrap wrap-anywhere" : "truncate",
+                 selectableLabel && "select-text!",
+                 headingClass,
+@@ -772,6 +782,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
+                 previewText
+               )}
+             </span>
++            <McpOriginLabel origin={mcpOrigin} />
+             {answerPreview ? (
+               <span
+                 className={cn(
+diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+index 32966cff..c0745d83 100644
+--- a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
++++ b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
+@@ -52,6 +52,7 @@ import {
+   ToolActivityIconView,
+ } from "./TimelineToolActivityIcon";
+ import {
++  McpOriginLabel,
+   useThreadReadTarget,
+   threadReadLabel,
+   ThreadReadLabel,
+@@ -63,6 +64,7 @@ import {
+   thoughtPreviewMarkdown,
+   toolGroupSummaryIconName,
+   workEntryIconName,
++  workEntryMcpOrigin,
+ } from "./TimelineWorkEntryRow.logic";
+ import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
+ import { useMcpServerIcon } from "./McpServerIconsContext";
+@@ -491,6 +493,7 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
+ 
+ function LiveActivityRow({
+   label,
++  mcpOrigin = null,
+   iconName,
+   iconNode,
+   toolIcon,
+@@ -499,6 +502,7 @@ function LiveActivityRow({
+   shimmer = false,
+ }: {
+   label: ReactNode;
++  mcpOrigin?: string | null;
+   iconName?: WorkEntryIconName;
+   /** Replaces the named icon. */
+   iconNode?: ReactNode;
+@@ -516,6 +520,7 @@ function LiveActivityRow({
+     >
+       <LiveActivityContent
+         label={label}
++        mcpOrigin={mcpOrigin}
+         iconName={iconName}
+         iconNode={iconNode}
+         toolIcon={toolIcon}
+@@ -540,6 +545,7 @@ function LiveActivityRow({
+ 
+ function LiveActivityContent({
+   label,
++  mcpOrigin = null,
+   iconName,
+   iconNode,
+   toolIcon,
+@@ -549,6 +555,7 @@ function LiveActivityContent({
+   highlighted = false,
+ }: {
+   label: ReactNode;
++  mcpOrigin?: string | null;
+   iconName: WorkEntryIconName | undefined;
+   iconNode?: ReactNode;
+   toolIcon?: ToolActivityIcon | undefined;
+@@ -591,14 +598,18 @@ function LiveActivityContent({
+         ) : null
+       }
+       label={
+-        <span
+-          className={cn(
+-            "block truncate",
+-            highlighted && "text-foreground",
+-            active && "live-tool-shine",
+-          )}
+-        >
+-          {label}
++        <span className="flex min-w-0 items-baseline gap-1.5">
++          <span
++            className={cn(
++              "block truncate",
++              highlighted && "text-foreground",
++              active && "live-tool-shine",
++            )}
++          >
++            {label}
++          </span>
++          {/* Outside the shine, which would paint over its dimmer color. */}
++          <McpOriginLabel origin={mcpOrigin} />
+         </span>
+       }
+       trailing={
+@@ -626,6 +637,7 @@ export function LiveWorkEntryTimelineRow({
+   );
+   const label = liveWorkEntryLabel(row.entry, ctx.workspaceRoot, row.active, m, ctx.windowsHost);
+   const threadLabel = threadReadLabel(label, row.entry, threadTarget, m);
++  const mcpOrigin = workEntryMcpOrigin(row.entry);
+ 
+   const item = row.entry.projectedItem?.item;
+   const pendingApproval =
+@@ -648,7 +660,7 @@ export function LiveWorkEntryTimelineRow({
+       )}
+       aria-label={
+         failed
+-          ? gt`${{ label: `${thoughtLine ? `${thoughtLine} ` : ""}${threadLabel?.text ?? label}` }}, tool call failed`
++          ? gt`${{ label: `${thoughtLine ? `${thoughtLine} ` : ""}${threadLabel?.text ?? label}${mcpOrigin ? ` (${mcpOrigin})` : ""}` }}, tool call failed`
+           : undefined
+       }
+       aria-expanded={row.expanded}
+@@ -706,6 +718,7 @@ export function LiveWorkEntryTimelineRow({
+             label
+           )
+         }
++        mcpOrigin={mcpOrigin}
+         iconName={workEntryIconName(row.entry)}
+         toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon ?? serverIcon}
+         failed={failed}

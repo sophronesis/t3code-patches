@@ -27,6 +27,9 @@
 # provider exactly like a manual model-picker switch + continue. one retry
 # per run, claude driver only (kind `claudeAgent`). null (default) = off.
 #
+# mcp-origin.patch - mcp tool rows name their server in a darker gray after the
+# tool: "Sessions Search (tardigrade)". T3's own mcp tools read "(t3-code)".
+#
 # patches are applied to the SOURCE and the whole app is rebuilt (not sed on
 # the minified client dist): the desktop app's libexec/t3code/apps/server is a
 # symlink into the UNWRAPPED out, so dist hacks never reach the desktop
@@ -55,6 +58,7 @@ let
       ./../../../patches/usage-bars.patch
       ./../../../patches/taskmon-bars.patch
       ./../../../patches/safeguard-fallback.patch
+      ./../../../patches/mcp-origin.patch
     ];
   });
 in

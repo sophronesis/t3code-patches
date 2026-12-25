@@ -12,10 +12,11 @@ git apply patches/unfold-runs.patch
 git apply patches/usage-bars.patch
 git apply patches/taskmon-bars.patch
 git apply patches/safeguard-fallback.patch
+git apply patches/mcp-origin.patch
 ```
 
 or let nix do it: [`nix/packages/t3code-unfolded/package.nix`](nix/packages/t3code-unfolded/package.nix)
-injects all four into `t3code.unwrapped.patches` and rebuilds from source.
+injects all five into `t3code.unwrapped.patches` and rebuilds from source.
 Canonical source of truth for the nix packaging is
 `packages/t3code-unfolded/` in the nixos config (~/.config/nixos, not on github);
 this repo mirrors it with patch paths adjusted.
@@ -103,10 +104,27 @@ Configured via `~/.t3/userdata/settings.json` (watched live, null = off):
   helpers in `safeguardFallback.ts`, tests in `SafeguardFallbackWorker.test.ts`,
   wiring in `runtimeLayer.ts`), settings field in `packages/contracts/src/settings.ts`
 
+## mcp-origin.patch
+
+MCP tool rows in the chat timeline name the server they come from, in a darker
+gray after the tool: `Sessions Search (tardigrade)` instead of
+`Sessions Search`. Finished rows and the live row both.
+
+- the name is the `toolSource.name` stored with the call, so older threads show
+  it too; only `mcp:` sources count (codex's browser / computer use sources are
+  not servers)
+- T3's own MCP tools are stored without a source and read `(t3-code)`
+- a row that is too narrow cuts the title, not the server name
+- the bracket sits outside the live row's shine span, otherwise the gradient
+  would paint over the dimmer color
+
+- files: `TimelineWorkEntryRow.tsx`, `TimelineWorkEntryRow.logic.ts` and
+  `TimelineWorkGroupRows.tsx` in `apps/web/src/components/chat/`
+
 ## repo layout
 
 ```
-patches/                      the four source patches (canonical: nixos config packages/t3code-unfolded/)
+patches/                      the five source patches (canonical: nixos config packages/t3code-unfolded/)
 nix/packages/t3code-unfolded/ standalone nix package wrapping llm-agents t3code with the patches
 t3/                           drop-in ~/.t3/userdata config (settings, keybindings, theme)
 opencode/                     drop-in ~/.config/opencode config - the GLOBAL opencode
