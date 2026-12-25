@@ -71,6 +71,18 @@ opencode-taskmon (~/projects, not on github) pill -
 bars are read from `~/.local/state/taskmon/*.json` via a new `taskmon.list`
 server RPC (rate / ETA / stale, refreshed every 2.5s).
 
+The block only shows up once a job writes such a file. To make claude code do
+that on its own for every long job, do at least one of these:
+
+- add the contents of [`claude/taskmon.md`](claude/taskmon.md) to your
+  `~/.claude/CLAUDE.md`
+- add it as a skill: copy [`claude/skills/taskmon/`](claude/skills/taskmon)
+  to `~/.claude/skills/taskmon/`
+
+Both is best: the text in `taskmon.md` sends claude to the skill for the
+recipes. Either way the `taskmon` CLI has to be on PATH, see
+[INSTALL.md](INSTALL.md#5-taskmon-plugin--cli).
+
 - new server RPC: contracts `taskmon.ts` + `apps/server/src/taskmon.ts`;
   a new RPC must also go into the two exhaustive maps
   `RpcAuthorization.ts` (RPC_REQUIRED_SCOPES) and `RpcInstrumentation.ts`
@@ -143,6 +155,8 @@ opencode/                     drop-in ~/.config/opencode config - the GLOBAL ope
                               (custom providers, MCP servers, LSP, plugins, agents)
 claude/taskmon.md             the taskmon block of ~/.claude/CLAUDE.md - tells claude code to
                               put a progress pill on every long job
+claude/skills/taskmon/        the claude code taskmon skill that block points to (recipes for
+                              rclone, rsync, builds, ssh jobs and loops)
 plugins/opencode-taskmon/     full opencode-taskmon plugin source + the `taskmon` CLI
                               (canonical: ~/projects/opencode-taskmon, mirrored in
                               opencode-desktop-patches/plugins/ too)
