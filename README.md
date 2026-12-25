@@ -23,6 +23,8 @@ this repo mirrors it with patch paths adjusted.
 
 ## unfold-runs.patch
 
+<img src="images/unfold-runs.png" width="850" alt="the same finished run without the patch (one folded row) and with it (every step listed)">
+
 Upstream folds every completed run into one "Worked for Xm" row - only the
 final reply stays visible, and there is no setting for it
 (`toolCallVisibility` only filters tool calls). This patch short-circuits the
@@ -59,6 +61,8 @@ Subscription limits as bars everywhere:
 - files: `packages/server/src/...` (HttpQuotaAccount), client usage/limits UI
 
 ## taskmon-bars.patch
+
+<img src="images/taskmon-bars.png" width="300" alt="tasks block with running, stale, failed and finished jobs">
 
 "Tasks" block in the thread details card (default-visible, last by default
 below Context window and Machine load, movable like the other blocks):
