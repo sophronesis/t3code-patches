@@ -3,8 +3,8 @@
 Source patches against the [T3 Code](https://github.com/numtide/llm-agents.nix)
 (t3code) daily builds, plus everything needed to replicate the full desktop
 setup on a fresh machine - see [INSTALL.md](INSTALL.md) for the complete
-install guide. Base: t3code **0.1.16** (llm-agents `t3code` as of
-**2026-12-17**; patches rebase on every bump). Apply from the monorepo root:
+install guide. Base: t3code **0.1.18** (llm-agents `t3code` as of
+**2026-12-26**; patches rebase on every bump). Apply from the monorepo root:
 
 ```sh
 git apply --check patches/unfold-runs.patch   # verify first

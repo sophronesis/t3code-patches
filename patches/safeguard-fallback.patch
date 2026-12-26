@@ -36,21 +36,18 @@ model-picker switch + continue.
 
 diff --git a/apps/server/src/orchestration-v2/SafeguardFallbackWorker.test.ts b/apps/server/src/orchestration-v2/SafeguardFallbackWorker.test.ts
 new file mode 100644
-index 00000000..5c80ac78
+index 000000000..c51d9e131
 --- /dev/null
 +++ b/apps/server/src/orchestration-v2/SafeguardFallbackWorker.test.ts
-@@ -0,0 +1,344 @@
+@@ -0,0 +1,341 @@
 +import { assert, describe, it } from "@effect/vitest";
++import { CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
++import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 +import {
-+  CommandId,
-+  type MessageId,
-+  type ModelSelection,
 +  type OrchestrationV2Command,
 +  type OrchestrationV2DomainEvent,
-+  ProviderInstanceId,
-+  RunId,
-+  ThreadId,
-+} from "@t3tools/contracts";
++} from "@t3tools/contracts/orchestrationV2";
++import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 +import * as Effect from "effect/Effect";
 +import * as Layer from "effect/Layer";
 +import * as Queue from "effect/Queue";
@@ -386,11 +383,12 @@ index 00000000..5c80ac78
 +});
 diff --git a/apps/server/src/orchestration-v2/SafeguardFallbackWorker.ts b/apps/server/src/orchestration-v2/SafeguardFallbackWorker.ts
 new file mode 100644
-index 00000000..4a57bbe0
+index 000000000..9a300203b
 --- /dev/null
 +++ b/apps/server/src/orchestration-v2/SafeguardFallbackWorker.ts
-@@ -0,0 +1,89 @@
-+import { RunId, ThreadId, type OrchestrationV2DomainEvent } from "@t3tools/contracts";
+@@ -0,0 +1,90 @@
++import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
++import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 +import * as Effect from "effect/Effect";
 +import * as Layer from "effect/Layer";
 +import * as Stream from "effect/Stream";
@@ -480,7 +478,7 @@ index 00000000..4a57bbe0
 +  }),
 +);
 diff --git a/apps/server/src/orchestration-v2/runtimeLayer.ts b/apps/server/src/orchestration-v2/runtimeLayer.ts
-index 8da2e848..7b08eab6 100644
+index 3c4f05c26..4822998f1 100644
 --- a/apps/server/src/orchestration-v2/runtimeLayer.ts
 +++ b/apps/server/src/orchestration-v2/runtimeLayer.ts
 @@ -1,6 +1,7 @@
@@ -491,7 +489,7 @@ index 8da2e848..7b08eab6 100644
  import * as Scheduler from "../scheduling/Scheduler.ts";
  import * as Layer from "effect/Layer";
  import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-@@ -439,6 +440,9 @@ export const layerProduction = Layer.mergeAll(
+@@ -461,6 +462,9 @@ export const layerProduction = Layer.mergeAll(
    UsageLimitRecoveryWorker.layer.pipe(
      Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
    ),
@@ -503,22 +501,21 @@ index 8da2e848..7b08eab6 100644
    EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
 diff --git a/apps/server/src/orchestration-v2/safeguardFallback.ts b/apps/server/src/orchestration-v2/safeguardFallback.ts
 new file mode 100644
-index 00000000..7bc9d609
+index 000000000..8c31627b7
 --- /dev/null
 +++ b/apps/server/src/orchestration-v2/safeguardFallback.ts
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,72 @@
++import { CommandId, MessageId } from "@t3tools/contracts/baseSchemas";
++import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 +import {
-+  CommandId,
 +  isDelegatedAppThread,
-+  MessageId,
-+  type ModelSelection,
 +  type OrchestrationV2Command,
 +  type OrchestrationV2ProviderFailure,
 +  type OrchestrationV2Run,
 +  type OrchestrationV2ThreadProjection,
 +  type OrchestrationV2TurnItem,
-+  type ProviderInstanceId,
-+} from "@t3tools/contracts";
++} from "@t3tools/contracts/orchestrationV2";
++import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 +import { modelSelectionsEqual } from "@t3tools/shared/model";
 +import {
 +  latestExecutedRun,
@@ -581,10 +578,10 @@ index 00000000..7bc9d609
 +  };
 +}
 diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
-index e37a63ec..2f4e0068 100644
+index b71087de5..9f7615bae 100644
 --- a/packages/contracts/src/settings.ts
 +++ b/packages/contracts/src/settings.ts
-@@ -1526,6 +1526,13 @@ export const ServerSettings = Schema.Struct({
+@@ -1623,6 +1623,13 @@ export const ServerSettings = Schema.Struct({
    fallbackModelSelection: Schema.NullOr(ModelSelection).pipe(
      Schema.withDecodingDefault(Effect.succeed(null)),
    ),
@@ -598,7 +595,7 @@ index e37a63ec..2f4e0068 100644
    defaultRuntimeMode: RuntimeMode.pipe(
      Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE)),
    ),
-@@ -2266,6 +2273,7 @@ export const ServerSettingsPatch = Schema.Struct({
+@@ -2425,6 +2432,7 @@ export const ServerSettingsPatch = Schema.Struct({
    defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
    defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
    fallbackModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),

@@ -10,35 +10,41 @@ a darker gray (muted-foreground at 60%). finished rows and the live row both.
 - a row that is too narrow cuts the title, not the server name.
 
 diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.logic.ts b/apps/web/src/components/chat/TimelineWorkEntryRow.logic.ts
-index 894236bb..0976e195 100644
+index 4791e5ed0..81dc1b6f7 100644
 --- a/apps/web/src/components/chat/TimelineWorkEntryRow.logic.ts
 +++ b/apps/web/src/components/chat/TimelineWorkEntryRow.logic.ts
-@@ -155,6 +155,12 @@ ${{ input: JSON.stringify(input, null, 2) }}`),
+@@ -1,4 +1,5 @@
+ import { mSource, msg } from "gt-react";
++import { resolveWorkEntryToolPresentation } from "@t3tools/client-runtime/work-log/presentation";
+ import type { MarkdownExtensions } from "~/markdown/wordsHast";
+ import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
+ import { markdownProseDirection, type TextDirection } from "~/textDirection";
+@@ -84,6 +85,12 @@ ${{ input: JSON.stringify(input, null, 2) }}`),
    return blocks.length > 0 ? blocks.join("\n\n") : null;
  }
  
 +/** The MCP server a tool call came from. T3's own tools are stored without a source. */
 +export function workEntryMcpOrigin(workEntry: TimelineWorkEntry): string | null {
 +  if (workEntry.toolSource?.key.startsWith("mcp:")) return workEntry.toolSource.name;
-+  return resolveWorkEntryToolPresentation(workEntry, undefined, m) ? "t3-code" : null;
++  return resolveWorkEntryToolPresentation(workEntry, undefined) ? "t3-code" : null;
 +}
 +
- export function workEntryIconName(workEntry: TimelineWorkEntry): WorkEntryIconName {
-   if (workEntry.structuredPayload?.type === "notification") {
-     if (workEntry.structuredPayload.outcome === "failed") return "circle-alert";
+ // Look past the visible label so long destinations and inline delimiters can close.
+ // This is bounded lookahead, not document-wide Markdown parity: a closing delimiter
+ // or reference definition beyond this prefix remains unresolved by the parser.
 diff --git a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
-index 1fed6242..375f61c5 100644
+index 130b149b6..31afab1fb 100644
 --- a/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
 +++ b/apps/web/src/components/chat/TimelineWorkEntryRow.tsx
-@@ -88,6 +88,7 @@ import {
-   workEntryRawCommand,
+@@ -93,6 +93,7 @@ import {
    buildToolCallExpandedBody,
-   workEntryIconName,
-+  workEntryMcpOrigin,
    sliceThoughtPreviewSource,
+   thoughtPreviewDirection,
++  workEntryMcpOrigin,
    thoughtPreviewMarkdown,
  } from "./TimelineWorkEntryRow.logic";
-@@ -266,6 +267,11 @@ export function ThreadReadLabel({
+ import { inspectorHasDetail, inspectorRepeatsLabel } from "./V2ItemInspector.logic";
+@@ -318,6 +319,11 @@ function ReasoningTraceEntry({
    );
  }
  
@@ -47,10 +53,10 @@ index 1fed6242..375f61c5 100644
 +  return origin ? <span className="shrink-0 text-muted-foreground/60">({origin})</span> : null;
 +}
 +
- const toolCallExpandedBodyClassName =
-   "max-h-64 cursor-text overflow-auto whitespace-pre-wrap break-words font-mono text-secondary-label text-(length:--font-size-code,var(--text-2xs)) leading-relaxed select-text";
- 
-@@ -681,7 +687,11 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
+ export function ReasoningTraceContent({ entries }: { entries: ReadonlyArray<TimelineWorkEntry> }) {
+   const { isWorking, latestRunId } = use(TimelineRowActivityCtx);
+   const isStreaming = (entry: TimelineWorkEntry) =>
+@@ -708,7 +714,11 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
          ? "text-secondary-label"
          : "text-foreground/80";
    const threadLabel = isReasoning ? null : threadReadLabel(previewText, workEntry, threadTarget, m);
@@ -63,84 +69,81 @@ index 1fed6242..375f61c5 100644
      .filter(Boolean)
      .join(": ");
    const accessibleDisplayText = showFailedIndicator
-@@ -748,7 +758,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
+@@ -783,7 +793,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
              <span
-               ref={labelRef}
+               ref={commandNotice ? undefined : labelRef}
                className={cn(
 -                answerPreview || mcpSignIn ? "min-w-0" : "min-w-0 flex-1",
 +                answerPreview || mcpSignIn || mcpOrigin ? "min-w-0" : "min-w-0 flex-1",
-                 wrapLabel ? "whitespace-pre-wrap wrap-anywhere" : "truncate",
-                 selectableLabel && "select-text!",
-                 headingClass,
-@@ -772,6 +782,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
-                 previewText
+                 wrapLabel
+                   ? "whitespace-pre-wrap wrap-anywhere"
+                   : commandNotice
+@@ -821,6 +831,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
+                 )
                )}
              </span>
 +            <McpOriginLabel origin={mcpOrigin} />
              {answerPreview ? (
                <span
-                 className={cn(
+                 dir="auto"
 diff --git a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
-index 32966cff..c0745d83 100644
+index d3f2bbd0e..b655a90a1 100644
 --- a/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
 +++ b/apps/web/src/components/chat/TimelineWorkGroupRows.tsx
-@@ -52,6 +52,7 @@ import {
-   ToolActivityIconView,
- } from "./TimelineToolActivityIcon";
- import {
-+  McpOriginLabel,
-   useThreadReadTarget,
-   threadReadLabel,
+@@ -62,10 +62,12 @@ import {
    ThreadReadLabel,
-@@ -63,6 +64,7 @@ import {
-   thoughtPreviewMarkdown,
-   toolGroupSummaryIconName,
-   workEntryIconName,
+   ReasoningTraceContent,
+   SimpleWorkEntryRow,
++  McpOriginLabel,
+ } from "./TimelineWorkEntryRow";
+ import {
+   sliceThoughtPreviewSource,
+   thoughtPreviewDirection,
 +  workEntryMcpOrigin,
+   thoughtPreviewMarkdown,
  } from "./TimelineWorkEntryRow.logic";
  import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
- import { useMcpServerIcon } from "./McpServerIconsContext";
-@@ -491,6 +493,7 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
- 
+@@ -557,6 +559,7 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
  function LiveActivityRow({
    label,
+   dir,
 +  mcpOrigin = null,
    iconName,
    iconNode,
    toolIcon,
-@@ -499,6 +502,7 @@ function LiveActivityRow({
-   shimmer = false,
- }: {
+@@ -567,6 +570,7 @@ function LiveActivityRow({
    label: ReactNode;
+   /** The direction of a label the agent wrote. */
+   dir?: TextDirection | undefined;
 +  mcpOrigin?: string | null;
    iconName?: WorkEntryIconName;
    /** Replaces the named icon. */
    iconNode?: ReactNode;
-@@ -516,6 +520,7 @@ function LiveActivityRow({
-     >
+@@ -585,6 +589,7 @@ function LiveActivityRow({
        <LiveActivityContent
          label={label}
+         dir={dir}
 +        mcpOrigin={mcpOrigin}
          iconName={iconName}
          iconNode={iconNode}
          toolIcon={toolIcon}
-@@ -540,6 +545,7 @@ function LiveActivityRow({
- 
+@@ -611,6 +616,7 @@ function LiveActivityRow({
  function LiveActivityContent({
    label,
+   dir,
 +  mcpOrigin = null,
    iconName,
    iconNode,
    toolIcon,
-@@ -549,6 +555,7 @@ function LiveActivityContent({
-   highlighted = false,
+@@ -621,6 +627,7 @@ function LiveActivityContent({
  }: {
    label: ReactNode;
+   dir?: TextDirection | undefined;
 +  mcpOrigin?: string | null;
    iconName: WorkEntryIconName | undefined;
    iconNode?: ReactNode;
    toolIcon?: ToolActivityIcon | undefined;
-@@ -591,14 +598,18 @@ function LiveActivityContent({
+@@ -663,18 +670,22 @@ function LiveActivityContent({
          ) : null
        }
        label={
@@ -148,26 +151,34 @@ index 32966cff..c0745d83 100644
 -          className={cn(
 -            "block truncate",
 -            highlighted && "text-foreground",
--            active && "live-tool-shine",
+-            active && "live-tool-shine relative",
 -          )}
+-          dir={dir}
 -        >
 -          {label}
+-          {active ? (
+-            <ActivityShimmerOverlay className="truncate">{label}</ActivityShimmerOverlay>
+-          ) : null}
 +        <span className="flex min-w-0 items-baseline gap-1.5">
 +          <span
 +            className={cn(
 +              "block truncate",
 +              highlighted && "text-foreground",
-+              active && "live-tool-shine",
++              active && "live-tool-shine relative",
 +            )}
++            dir={dir}
 +          >
 +            {label}
++            {active ? (
++              <ActivityShimmerOverlay className="truncate">{label}</ActivityShimmerOverlay>
++            ) : null}
 +          </span>
 +          {/* Outside the shine, which would paint over its dimmer color. */}
 +          <McpOriginLabel origin={mcpOrigin} />
          </span>
        }
        trailing={
-@@ -626,6 +637,7 @@ export function LiveWorkEntryTimelineRow({
+@@ -702,6 +713,7 @@ export function LiveWorkEntryTimelineRow({
    );
    const label = liveWorkEntryLabel(row.entry, ctx.workspaceRoot, row.active, m, ctx.windowsHost);
    const threadLabel = threadReadLabel(label, row.entry, threadTarget, m);
@@ -175,7 +186,7 @@ index 32966cff..c0745d83 100644
  
    const item = row.entry.projectedItem?.item;
    const pendingApproval =
-@@ -648,7 +660,7 @@ export function LiveWorkEntryTimelineRow({
+@@ -728,7 +740,7 @@ export function LiveWorkEntryTimelineRow({
        )}
        aria-label={
          failed
@@ -184,10 +195,10 @@ index 32966cff..c0745d83 100644
            : undefined
        }
        aria-expanded={row.expanded}
-@@ -706,6 +718,7 @@ export function LiveWorkEntryTimelineRow({
-             label
+@@ -787,6 +799,7 @@ export function LiveWorkEntryTimelineRow({
            )
          }
+         dir={thoughtPreview === null ? undefined : thoughtPreviewDirection(thoughtPreview)}
 +        mcpOrigin={mcpOrigin}
          iconName={workEntryIconName(row.entry)}
          toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon ?? serverIcon}
